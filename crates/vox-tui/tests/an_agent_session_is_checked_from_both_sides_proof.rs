@@ -300,13 +300,27 @@ fn an_agent_session_is_checked_from_both_sides() {
         "PRODUCT (3): the answer must come from bob's node: {}",
         ping.stdout
     );
-    let s = &answer["sessions"][0];
     assert!(
-        s["session"] == "session-bob"
-            && s["reach"] == "interrupt"
-            && s["last_read_ms"].as_u64().is_some_and(|t| t > 0),
-        "PRODUCT (3): the answer must name session-bob, that an urgent message interrupts it, \
-         and when it last read: {s}"
+        answer.get("sessions").is_none()
+            && answer["participants"].as_array().is_some_and(Vec::is_empty)
+            && answer["vox"].is_string()
+            && !ping.stdout.contains("session-bob")
+            && !ping.stdout.contains("last_read_ms")
+            && !ping.stdout.contains("interrupt"),
+        "PRODUCT (3): ping must report only public participation/protocol, not private \
+         inventory, route or read times: {answer}"
+    );
+    let bob_public = support::introduce_public_participant(bob, &room, "session-bob");
+    let public_ping = alice.vox(
+        None,
+        &["room", "ping", &room, "bob", "--json", "--wait", "120"],
+    );
+    public_ping.expect_ok("ping bob after his explicit public participation");
+    assert!(
+        public_ping.json()["participants"].as_array().is_some_and(|participants| participants.iter()
+            .any(|participant| participant["participant"] == bob_public))
+            && !public_ping.stdout.contains("session-bob"),
+        "PRODUCT (3): public ping omitted the introduced participant or leaked its private source: {public_ping:?}"
     );
     // A ping marked urgent by hand is still the daemons' business.
     alice

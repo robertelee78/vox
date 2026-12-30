@@ -591,38 +591,3 @@ pub fn check_working_room(
         }
     }
 }
-
-/// `text` with its session's current name in `at.session_name` (ADR-029 MD-1, MD-2): when it is an
-/// envelope from a session registered on this node (`from` names it) and carries no name yet, the
-/// name that session's harness last gave, from its registration. Anything else is `text` as it is.
-/// The name is the node's claim (MD-3); the model never supplies it.
-#[must_use]
-pub fn fill_name(paths: &crate::node::paths::Paths, text: &str) -> String {
-    let Ok(mut env) = Envelope::parse(text) else {
-        return text.to_owned();
-    };
-    if env.from.trim().is_empty() || env.at.session_name.is_some() {
-        return text.to_owned();
-    }
-    let name = std::fs::read(paths.session_file(env.from.trim()))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["name"].as_str().map(str::to_owned))
-        .filter(|n| !n.trim().is_empty());
-    match name {
-        Some(n) => {
-            env.at.session_name = Some(n);
-            let mut metadata = Envelope::new(SESSION, "");
-            metadata.from.clone_from(&env.from);
-            metadata.at.session_name.clone_from(&env.at.session_name);
-            if metadata.to_text().len() <= crate::node::content::MAX_TEXT_LEN {
-                env.to_text()
-            } else {
-                // The complete name is in the Session's authoritative metadata record. Do not
-                // make an otherwise valid message fail merely by repeating that metadata.
-                text.to_owned()
-            }
-        }
-        None => text.to_owned(),
-    }
-}

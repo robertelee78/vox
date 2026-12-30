@@ -2,14 +2,7 @@ use super::*;
 use crate::node::channel::session_projection::{
     ProjectionProgress, ProjectionWork, Query, Reply as SessionReply,
 };
-use crate::node::history_budget::{BufferCharge, Job};
-
 type ActorReply = Option<oneshot::Sender<Outcome>>;
-
-pub(in crate::node::actor) struct ArchiveReceipt {
-    pub(in crate::node::actor) plan: PrivatePlan,
-    pub(in crate::node::actor) bounds: Bounds,
-}
 
 #[derive(Clone, Copy)]
 enum DriveStage {
@@ -140,17 +133,6 @@ enum After {
         guard: Option<computer::ComputerPolicyGuard>,
     },
     SupportDiscovery(SupportStage),
-    Live {
-        answer: oneshot::Sender<Result<pending_upgrade::LivePageResult>>,
-        guard: history_demand::CurrentPrivateGuard,
-        charge: BufferCharge,
-    },
-    Archive {
-        answer: oneshot::Sender<std::result::Result<ArchiveReceipt, String>>,
-        guard: history_demand::PrivateGuard,
-        job: Job,
-        charge: BufferCharge,
-    },
     Admission {
         answer: oneshot::Sender<Option<crate::node::sessionstream::Expiring>>,
         guard: history_demand::CurrentPrivateGuard,
@@ -177,8 +159,7 @@ impl Continuation {
         &self,
     ) -> Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>> {
         match &self.after {
-            After::Live { guard, .. } | After::Admission { guard, .. } => Some(guard.secret()),
-            After::Archive { guard, .. } => Some(guard.secret()),
+            After::Admission { guard, .. } => Some(guard.secret()),
             After::Drive { .. } | After::SupportDiscovery(_) => None,
         }
     }
@@ -188,19 +169,6 @@ impl Continuation {
                 .channels
                 .get(room)
                 .is_some_and(|current| Arc::ptr_eq(current, &self.instance))
-    }
-    fn flow_guard(&self) -> Option<FlowGuard> {
-        match &self.after {
-            After::Live { guard, .. } => Some(FlowGuard::Live {
-                guard: guard.clone(),
-                initial: false,
-            }),
-            After::Archive { guard, .. } => Some(FlowGuard::Archive {
-                guard: guard.clone(),
-                initial: false,
-            }),
-            _ => None,
-        }
     }
 }
 
@@ -320,125 +288,6 @@ impl Node {
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    pub(in crate::node::actor) fn park_session_release(
-        &mut self,
-        room: Digest32,
-        owner: (SharedChannel, u64, Arc<maintenance_save::Lifetime>),
-        ensure: bool,
-        guard: Option<computer::ComputerPolicyGuard>,
-        missed: BTreeSet<Digest32>,
-        reply: ActorReply,
-    ) {
-        let (instance, attachment, lifetime) = owner;
-        if let Some(parked) = self.parked_private_drives.get(&room) {
-            if parked.attachment != attachment
-                || !parked
-                    .instance
-                    .upgrade()
-                    .is_some_and(|held| Arc::ptr_eq(&held, &instance))
-            {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Outcome::Failed(Fault::ChannelNotOpen));
-                }
-                return;
-            }
-        }
-        let token = self.next_token;
-        self.next_token += 1;
-        let mut tasks = Vec::new();
-        let mut deadlines = BTreeMap::new();
-        for peer in &missed {
-            let notify = self.refused_otps.release_notifier(*peer);
-            let mut wake = Box::pin(Arc::clone(&notify).notified_owned());
-            wake.as_mut().enable();
-            let tx = self.net_tx.clone();
-            let member = *peer;
-            tasks.push(self.spawn_join_housekeeping(async move {
-                loop {
-                    wake.await;
-                    wake = Box::pin(Arc::clone(&notify).notified_owned());
-                    wake.as_mut().enable();
-                    if tx
-                        .send(NetEvent::PrivateReleaseDue {
-                            room,
-                            peer: member,
-                            token,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
-            if let Some(since) = self.one_time_waits.get(&(room, *peer)).copied() {
-                deadlines.insert(*peer, since);
-                let delay = since
-                    .saturating_add(ONE_TIME_WAIT_MS)
-                    .saturating_sub(self.now_ms().get());
-                let tx = self.net_tx.clone();
-                let peer = *peer;
-                tasks.push(self.spawn_join_housekeeping(async move {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    let _ = tx
-                        .send(NetEvent::PrivateReleaseDue { room, peer, token })
-                        .await;
-                }));
-            }
-        }
-        let initial: Vec<_> = missed.iter().copied().collect();
-        let tx = self.net_tx.clone();
-        tasks.push(self.spawn_join_housekeeping(async move {
-            for peer in initial {
-                if tx
-                    .send(NetEvent::PrivateReleaseDue { room, peer, token })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-        let release = ReleaseWait {
-            instance: Arc::downgrade(&instance),
-            attachment,
-            authority: lifetime.authority.clone(),
-            guard,
-            reply,
-            ensure,
-            missed,
-            ready: BTreeSet::new(),
-            deadlines,
-            token,
-            tasks,
-        };
-        if let Some(parked) = self.parked_private_drives.get_mut(&room) {
-            parked.releases[usize::from(ensure)].push(release);
-        } else {
-            self.parked_private_drives.insert(
-                room,
-                ParkedPrivateDrive {
-                    instance: Arc::downgrade(&instance),
-                    attachment,
-                    stage: DriveStage::Query,
-                    guard: None,
-                    authority: lifetime.authority.clone(),
-                    releases: if ensure {
-                        [Vec::new(), vec![release]]
-                    } else {
-                        [vec![release], Vec::new()]
-                    },
-                    drive_active: false,
-                    upgrades: Vec::new(),
-                    busy_owner: None,
-                    room_wait: None,
-                    prerequisite: DriveWait::Projection,
-                    reply: None,
-                },
-            );
-        }
     }
 
     pub(in crate::node::actor) async fn wake_session_release(
@@ -1534,86 +1383,6 @@ impl Node {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::node::actor) async fn begin_owned_private_live(
-        &mut self,
-        room: Digest32,
-        instance: SharedChannel,
-        peer: Digest32,
-        revision: u64,
-        page: Result<Page>,
-        received_at: u64,
-        charge: BufferCharge,
-        guard: history_demand::CurrentPrivateGuard,
-        answer: oneshot::Sender<Result<pending_upgrade::LivePageResult>>,
-    ) -> bool {
-        let continuation = Continuation {
-            instance,
-            attachment: self.delivery_epoch,
-            lifetime: None,
-            after: After::Live {
-                answer,
-                guard: guard.clone(),
-                charge,
-            },
-        };
-        let work = Work::Live {
-            peer,
-            revision,
-            page,
-            received_at,
-            guard,
-        };
-        self.begin_pending_maintenance(
-            room,
-            maintenance_save::Work::Private(work),
-            maintenance_save::Continuation::Private(continuation),
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::node::actor) async fn begin_owned_private_archive(
-        &mut self,
-        room: Digest32,
-        instance: SharedChannel,
-        bounds: Bounds,
-        plan: PrivatePlan,
-        page: Page,
-        nonce: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
-        guard: history_demand::PrivateGuard,
-        job: Job,
-        charge: BufferCharge,
-        answer: oneshot::Sender<std::result::Result<ArchiveReceipt, String>>,
-    ) -> bool {
-        let work = Work::Archive {
-            bounds,
-            plan,
-            page: Box::new(page),
-            nonce,
-            guard: guard.clone(),
-        };
-        let continuation = Continuation {
-            instance,
-            attachment: self.delivery_epoch,
-            lifetime: None,
-            after: After::Archive {
-                answer,
-                guard,
-                job,
-                charge,
-            },
-        };
-        self.begin_pending_maintenance(
-            room,
-            maintenance_save::Work::Private(work),
-            maintenance_save::Continuation::Private(continuation),
-            None,
-        )
-        .await
-    }
-
     pub(in crate::node::actor) fn reject_owned_private(
         &mut self,
         room: Digest32,
@@ -1698,12 +1467,6 @@ impl Node {
         }
         let fault = fault_of(&error);
         match continuation.after {
-            After::Live { answer, .. } => {
-                let _ = answer.send(Err(error));
-            }
-            After::Archive { answer, .. } => {
-                let _ = answer.send(Err(error.to_string()));
-            }
             After::Admission { answer, .. } => {
                 let _ = answer.send(None);
             }
@@ -1739,26 +1502,6 @@ impl Node {
             return;
         }
         continuation.lifetime = None;
-        if let maintenance_save::Saved::Private(Saved::Flow(flow)) = result {
-            let Some(guard) = continuation.flow_guard() else {
-                self.reject_owned_private(
-                    room,
-                    Error::Profile("private flow continuation changed"),
-                    continuation,
-                    reply,
-                );
-                return;
-            };
-            continuation.lifetime = Some(lifetime);
-            self.continue_private(
-                room,
-                maintenance_save::Work::Private(Work::Flow { flow, guard }),
-                continuation,
-                reply,
-            )
-            .await;
-            return;
-        }
         if let After::SupportDiscovery(stage) = &continuation.after {
             let stage = *stage;
             self.finish_support_discovery(room, result, lifetime, continuation, reply, stage)
@@ -1778,33 +1521,6 @@ impl Node {
             return;
         }
         match (continuation.after, result) {
-            (
-                After::Live {
-                    answer,
-                    guard,
-                    charge,
-                },
-                maintenance_save::Saved::Private(Saved::PageFinished(
-                    pending_upgrade::PageResult::Live(result),
-                )),
-            ) => {
-                drop((lifetime, guard, charge));
-                let _ = answer.send(Ok(result));
-            }
-            (
-                After::Archive {
-                    answer,
-                    guard,
-                    job,
-                    charge,
-                },
-                maintenance_save::Saved::Private(Saved::PageFinished(
-                    pending_upgrade::PageResult::Archive(bounds, plan),
-                )),
-            ) => {
-                drop((lifetime, guard, job, charge));
-                let _ = answer.send(Ok(ArchiveReceipt { bounds, plan }));
-            }
             (
                 After::Admission { answer, guard },
                 maintenance_save::Saved::Private(Saved::Admitted(admitted)),

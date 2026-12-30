@@ -1,13 +1,12 @@
 //! Private component work uses the common retained save slot and its exact publication owner.
 use super::*;
 use crate::node::channel::{pending_control, pending_retention, pending_upgrade};
-use crate::node::history_demand::{Bounds, PrivatePlan};
-use crate::node::sessionstream::Page;
 use crate::node::store::Store;
 
 type Native = pending_upgrade::Saved;
 type Result<T, E = crate::error::Error> = std::result::Result<T, E>;
 
+#[allow(clippy::large_enum_variant)] // One bounded admission capture; avoid allocating each retained save command.
 pub(super) enum Work {
     Upgrade {
         finish_initial: bool,
@@ -19,24 +18,6 @@ pub(super) enum Work {
     Admit {
         admission: pending_upgrade::MediaAdmission,
         guard: history_demand::CurrentPrivateGuard,
-    },
-    Live {
-        peer: Digest32,
-        revision: u64,
-        page: Result<Page>,
-        received_at: u64,
-        guard: history_demand::CurrentPrivateGuard,
-    },
-    Archive {
-        bounds: Bounds,
-        plan: PrivatePlan,
-        page: Box<Page>,
-        nonce: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
-        guard: history_demand::PrivateGuard,
-    },
-    Flow {
-        flow: Box<pending_upgrade::PageFlow>,
-        guard: FlowGuard,
     },
 }
 
@@ -54,8 +35,6 @@ pub(super) enum Saved {
         pruned: usize,
     },
     ExpiryUnavailable,
-    Flow(Box<pending_upgrade::PageFlow>),
-    PageFinished(pending_upgrade::PageResult),
     Admitted(Option<crate::node::sessionstream::Expiring>),
 }
 
@@ -63,58 +42,11 @@ pub(super) enum NativeKind {
     Upgrade,
     Migration,
     Admission,
-    AutoFailure,
-    Flow(Box<pending_upgrade::PageFlow>),
-}
-
-#[derive(Clone)]
-pub(super) enum FlowGuard {
-    Live {
-        guard: history_demand::CurrentPrivateGuard,
-        initial: bool,
-    },
-    Archive {
-        guard: history_demand::PrivateGuard,
-        initial: bool,
-    },
-}
-impl FlowGuard {
-    fn prepare(&self, channel: &ChannelState, store: &Store) -> Result<()> {
-        if let Self::Archive {
-            guard,
-            initial: true,
-        } = self
-        {
-            guard.check(channel, store).map_err(Error::AppRefused)?;
-        }
-        Ok(())
-    }
-    fn boundary(&self, epoch: u64, finished: bool) -> Boundary {
-        match self {
-            Self::Live { guard, initial } => Boundary::Current {
-                guard: guard.clone(),
-                before: *initial,
-                after: false,
-            },
-            Self::Archive { guard, initial } => Boundary::Archive {
-                guard: guard.clone(),
-                epoch,
-                before: *initial,
-                after: finished,
-            },
-        }
-    }
 }
 
 pub(super) enum Boundary {
     Current {
         guard: history_demand::CurrentPrivateGuard,
-        before: bool,
-        after: bool,
-    },
-    Archive {
-        guard: history_demand::PrivateGuard,
-        epoch: u64,
         before: bool,
         after: bool,
     },
@@ -127,14 +59,6 @@ impl Boundary {
                 before,
                 after,
             } if if after_work { *after } else { *before } => guard.check_native(store),
-            Self::Archive {
-                guard,
-                epoch,
-                before,
-                after,
-            } if if after_work { *after } else { *before } => {
-                guard.check_native(store, *epoch).map_err(Error::AppRefused)
-            }
             _ => Ok(()),
         }
     }
@@ -153,6 +77,7 @@ pub(super) enum Prepared {
         boundary: Option<Boundary>,
     },
 }
+#[allow(clippy::large_enum_variant)] // A single retained native completion owns this modest inline import result.
 pub(super) enum Completed {
     Native {
         completed: Box<pending_upgrade::CompletedUpgrade>,
@@ -231,99 +156,6 @@ impl Work {
                     after: true,
                 }),
             }),
-            Self::Live {
-                peer,
-                revision,
-                page,
-                received_at,
-                guard,
-            } => {
-                if page.is_err() && channel.private_auto_in_flight(&peer, revision) {
-                    let error = page
-                        .err()
-                        .ok_or(Error::Profile("private refetch failure missing"))?;
-                    let pending = channel.prepare_pending_private_auto_failure(
-                        store,
-                        owner,
-                        (peer, revision, guard.nonce),
-                        error,
-                        now,
-                    )?;
-                    return Ok(Some(Prepared::Native {
-                        pending,
-                        kind: NativeKind::AutoFailure,
-                        boundary: Some(Boundary::Current {
-                            guard,
-                            before: true,
-                            after: false,
-                        }),
-                    }));
-                }
-                let automatic = page.as_ref().is_ok_and(|page| page.query.archive());
-                let flow = if automatic {
-                    pending_upgrade::PageFlow::automatic(
-                        channel,
-                        store,
-                        peer,
-                        revision,
-                        page,
-                        received_at,
-                        guard.nonce,
-                    )?
-                } else {
-                    pending_upgrade::PageFlow::live(
-                        channel,
-                        store,
-                        peer,
-                        revision,
-                        page,
-                        received_at,
-                        guard.nonce,
-                    )?
-                };
-                Self::Flow {
-                    flow: Box::new(flow),
-                    guard: FlowGuard::Live {
-                        guard,
-                        initial: true,
-                    },
-                }
-                .prepare(channel, store, owner, now)?
-            }
-            Self::Archive {
-                bounds,
-                plan,
-                page,
-                nonce,
-                guard,
-            } => {
-                guard.check(channel, store).map_err(Error::AppRefused)?;
-                let flow =
-                    pending_upgrade::PageFlow::archive(channel, store, bounds, plan, *page, nonce)?;
-                Self::Flow {
-                    flow: Box::new(flow),
-                    guard: FlowGuard::Archive {
-                        guard,
-                        initial: true,
-                    },
-                }
-                .prepare(channel, store, owner, now)?
-            }
-            Self::Flow { mut flow, guard } => {
-                guard.prepare(channel, store)?;
-                let epoch = channel.epoch();
-                match flow.prepare(channel, store, owner.clone(), now)? {
-                    pending_upgrade::PagePreparation::Work(pending) => Some(Prepared::Native {
-                        pending,
-                        kind: NativeKind::Flow(flow),
-                        boundary: Some(guard.boundary(epoch, false)),
-                    }),
-                    pending_upgrade::PagePreparation::Finished(result) => Some(Prepared::Ready {
-                        saved: Saved::PageFinished(result),
-                        boundary: Some(guard.boundary(epoch, true)),
-                    }),
-                }
-            }
         })
     }
 }
@@ -436,18 +268,6 @@ fn native_saved(saved: Native, kind: NativeKind) -> Result<Saved> {
             .admitted
             .map(Saved::Admitted)
             .ok_or(Error::Profile("native private admission receipt missing")),
-        NativeKind::AutoFailure => {
-            if !saved.cursor_committed {
-                return Err(Error::Profile("private refetch failure receipt missing"));
-            }
-            Ok(Saved::PageFinished(pending_upgrade::PageResult::Live(
-                pending_upgrade::LivePageResult::Complete(true),
-            )))
-        }
-        NativeKind::Flow(mut flow) => {
-            flow.accept(saved)?;
-            Ok(Saved::Flow(flow))
-        }
     }
 }
 

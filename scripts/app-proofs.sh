@@ -292,13 +292,44 @@ if [ -n "$proof_mutant" ]; then
     echo "app-proofs: MUTANT CONTROL $proof_mutant (not a candidate proof)" >&2
 fi
 
-XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh
-cargo build --release --bin vox
+# The ADR-059 authority candidate, for an explicitly isolated proof only:
+# XCFRAMEWORK_FEATURES=authority-candidate builds the embedded node (vox-ffi) and every `vox` of
+# the run (the app's helper, the knobs peer, the key-wait helper) with that one feature, each in
+# a target directory of its own, so the app and its daemons run the same candidate code. Nothing else is accepted, and unset builds
+# exactly what ships: test-knobs is never an FFI feature (vox-ffi has none; the knobs `vox` takes
+# vox-tui/test-knobs below) and never reaches the app's own binaries.
+case "${XCFRAMEWORK_FEATURES:-}" in
+    "")
+        unset XCFRAMEWORK_FEATURES
+        cli_target=target
+        knobs_target=target/proof-knobs
+        XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh
+        cargo build --release --bin vox
+        ;;
+    authority-candidate)
+        export XCFRAMEWORK_FEATURES
+        cli_target=target/proof-candidate
+        knobs_target=target/proof-knobs-candidate
+        echo "app-proofs: building the authority-candidate feature in the embedded node and in every vox of this run" >&2
+        CARGO_TARGET_DIR="$ROOT/$cli_target" XCFRAMEWORK_SLICES=macos scripts/build-xcframework.sh
+        cargo build --release --bin vox --features vox-tui/authority-candidate --target-dir "$cli_target"
+        ;;
+    *)
+        echo "app-proofs: APPARATUS: XCFRAMEWORK_FEATURES is unset or authority-candidate for this run," \
+            "not ${XCFRAMEWORK_FEATURES}; not building" >&2
+        exit 2
+        ;;
+esac
 # Apparatus, never the app's: a `vox` built with test-knobs, for a peer whose clock is set behind
 # (FirstRunProof step 3d, VOX_TEST_CLOCK_SKEW_MS), in a target directory of its own so the app's
 # `vox` is never one with knobs.
-cargo build --release --bin vox --features vox-tui/test-knobs --target-dir target/proof-knobs
-cargo build --release -p vox-tui --features test-knobs --example native_key_wait --target-dir target/proof-knobs
+if [ -n "${XCFRAMEWORK_FEATURES:-}" ]; then
+    cargo build --release --bin vox --features vox-tui/test-knobs,vox-tui/authority-candidate --target-dir "$knobs_target"
+    cargo build --release -p vox-tui --features test-knobs,authority-candidate --example native_key_wait --target-dir "$knobs_target"
+else
+    cargo build --release --bin vox --features vox-tui/test-knobs --target-dir "$knobs_target"
+    cargo build --release -p vox-tui --features test-knobs --example native_key_wait --target-dir "$knobs_target"
+fi
 
 # **The app under proof registers no background item** (#571): built with
 # VOX_PROOF_STUB_SERVICES, its login item and its LAN helper are stand-ins that record what was
@@ -325,7 +356,7 @@ grep -q vox-proof-service-stand-in "$DERIVED/Build/Products/Release/Vox.app/Cont
 
 APP="$DERIVED/Build/Products/Release/Vox.app"
 mkdir -p "$APP/Contents/Helpers"
-cp target/release/vox "$APP/Contents/Helpers/vox"
+cp "$cli_target/release/vox" "$APP/Contents/Helpers/vox"
 codesign --force --sign - --options runtime --identifier us.vox.cli "$APP/Contents/Helpers/vox"
 codesign --force --sign - --options runtime --preserve-metadata=entitlements "$APP"
 
@@ -435,8 +466,8 @@ TEST_RUNNER_VOX_PROOF_APP="$APP" TEST_RUNNER_VOX_PROOF_SCRATCH="$SCRATCH" \
     TEST_RUNNER_VOX_PROOF_STAGER_PORT="$(cat "$SCRATCH/stager.port")" \
     TEST_RUNNER_VOX_PROOF_STAGER_TOKEN="$TOKEN" \
     TEST_RUNNER_VOX_PROOF_FROM="${VOX_PROOF_FROM:-}" \
-    TEST_RUNNER_VOX_PROOF_KNOBS_VOX="$ROOT/target/proof-knobs/release/vox" \
-    TEST_RUNNER_VOX_PROOF_KEY_WAIT_HELPER="$ROOT/target/proof-knobs/release/examples/native_key_wait" \
+    TEST_RUNNER_VOX_PROOF_KNOBS_VOX="$ROOT/$knobs_target/release/vox" \
+    TEST_RUNNER_VOX_PROOF_KEY_WAIT_HELPER="$ROOT/$knobs_target/release/examples/native_key_wait" \
     TEST_RUNNER_VOX_PROOF_NATIVE_NODE="$NATIVE_NODE" \
     TEST_RUNNER_VOX_PROOF_OPENCODE_HOST="$ROOT/crates/vox-tui/tests/support/opencode_plugin_host.mjs" \
     TEST_RUNNER_VOX_PROOF_OMP_REPLAY="$ROOT/crates/vox-tui/tests/support/omp_bridge_replay.py" \

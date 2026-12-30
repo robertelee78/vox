@@ -68,15 +68,22 @@ fn names_and_me(
 #[uniffi::export]
 impl VoxNode {
     /// Request or inspect one bounded history operation for the exact saved room.
+    /// `request` carries the saved request, or the exact saved selector for a Session gap action.
+    /// Private recovery requires `peer`; optional `author` and `before` must be supplied together.
+    #[allow(clippy::too_many_arguments)] // Existing history action with its explicit private selectors.
     pub async fn room_history_demand(
         &self,
         room: String,
         instance: Vec<u8>,
         action: String,
         before: Option<String>,
+        peer: Option<String>,
+        author: Option<String>,
         request: Option<Vec<u8>>,
     ) -> Result<FfiHistoryDemandStatus, VoxError> {
-        use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+        use vox_core::node::api::{
+            HistoryDemandAction as Action, HistoryDemandPhase as Phase, PrivateHistorySelection,
+        };
         use vox_core::node::ipc::{Frame, Request};
         let channel_id = digest(&room, "room id")?;
         let instance: [u8; 16] = instance
@@ -89,7 +96,29 @@ impl VoxNode {
                     .map_err(|_| failed("The history request must contain exactly 16 bytes."))
             })
             .transpose()?;
+        if action != "private-recover" && (peer.is_some() || author.is_some()) {
+            return Err(failed("Private history selectors require private-recover."));
+        }
         let action = match action.as_str() {
+            "private-recover" if request.is_none() => {
+                Action::PrivateRecover {
+                    peer: input_fingerprint(peer.as_deref().ok_or_else(|| {
+                        failed("Private recovery requires its donor fingerprint.")
+                    })?)?,
+                    selection: match (author.as_deref(), before.as_deref()) {
+                        (Some(author), Some(entry)) => Some(PrivateHistorySelection::Before {
+                            author: input_fingerprint(author)?,
+                            entry: digest(entry, "entry")?,
+                        }),
+                        (None, None) => None,
+                        _ => {
+                            return Err(failed(
+                                "Private recovery requires author and before together.",
+                            ))
+                        }
+                    },
+                }
+            }
             "newest" if request.is_none() && before.is_none() => Action::Newest,
             "older" if request.is_none() => Action::Older {
                 before: digest(
@@ -105,6 +134,14 @@ impl VoxNode {
             },
             "cancel" if before.is_none() => Action::Cancel {
                 request: request.ok_or_else(|| failed("Cancel requires the saved request."))?,
+            },
+            "recover-session-gap" if before.is_none() => Action::RecoverSessionGap {
+                selector: request
+                    .ok_or_else(|| failed("Recovery requires the saved gap selector."))?,
+            },
+            "acknowledge-session-gap" if before.is_none() => Action::AcknowledgeSessionGap {
+                selector: request
+                    .ok_or_else(|| failed("Acknowledgement requires the saved gap selector."))?,
             },
             _ => return Err(failed("The history action or its arguments are invalid.")),
         };
@@ -150,6 +187,52 @@ impl VoxNode {
                 other => Err(crate::client::unexpected(&other)),
             }
         })
+        .await
+    }
+
+    /// Recover eligible history for the exact saved gap without acknowledging older coverage.
+    pub async fn recover_session_gap(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            instance,
+            "recover-session-gap".into(),
+            None,
+            None,
+            None,
+            Some(selector.to_vec()),
+        )
+        .await
+    }
+
+    /// End only the old gap's recovery obligation, not records, receipts or key obligations.
+    pub async fn acknowledge_session_gap(
+        &self,
+        room: String,
+        instance: Vec<u8>,
+        selector: String,
+    ) -> Result<FfiHistoryDemandStatus, VoxError> {
+        let selector =
+            vox_core::node::api::parse_session_gap_selector(&selector).ok_or_else(|| {
+                failed("The Session gap selector must be exactly 32 lowercase hex digits.")
+            })?;
+        self.room_history_demand(
+            room,
+            instance,
+            "acknowledge-session-gap".into(),
+            None,
+            None,
+            None,
+            Some(selector.to_vec()),
+        )
         .await
     }
 

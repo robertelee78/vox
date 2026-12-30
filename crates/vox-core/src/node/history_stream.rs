@@ -14,6 +14,7 @@ pub(crate) mod fence;
 pub(crate) mod private;
 pub(crate) mod pull;
 pub(crate) mod runtime;
+mod scoped_private;
 mod server;
 mod serving;
 mod source;

@@ -1417,7 +1417,8 @@ expect {
     run(["scp", *options, str(bundle), destination + ":" + guest + "/source.bundle"])
     args = " ".join(shlex.quote(arg) for arg in sys.argv[1:])
     controls = " ".join(name + "=" + shlex.quote(os.environ[name]) for name in
-                        ("VOX_PROOF_FROM", "VOX_PROOF_CONTINUE", "VOX_PROOF_SHA", "VOX_PROOF_STEP", "VOX_PROOF_MUTANT") if name in os.environ)
+                        ("VOX_PROOF_FROM", "VOX_PROOF_CONTINUE", "VOX_PROOF_SHA", "VOX_PROOF_STEP", "VOX_PROOF_MUTANT",
+                         "XCFRAMEWORK_FEATURES") if name in os.environ)
     remote = f'''set -eu
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 cd {shlex.quote(guest)}
@@ -1543,9 +1544,11 @@ def reclaim(guest):
     free = shutil.disk_usage(guest).free
     if free < floor + RUN_ROOM:
         # Debug artefacts gain new hashes run after run (25 GB seen); all rebuildable.
-        shutil.rmtree(guest / "build-cache/debug", ignore_errors=True)
+        # The isolated authority FFI has its own target, not the default target's debug.
+        for target in ("build-cache", "build-cache/proof-candidate"):
+            shutil.rmtree(guest / target / "debug", ignore_errors=True)
         pruned, free = free, shutil.disk_usage(guest).free
-        print(f"app-proofs: {gb(pruned)} free: removed build-cache/debug; now {gb(free)} free", flush=True)
+        print(f"app-proofs: {gb(pruned)} free: removed default and candidate debug caches; now {gb(free)} free", flush=True)
     if free < floor:
         raise RuntimeError(f"guest has {gb(free)} free; needs at least {gb(floor)} (the product's pull "
                            f"reserve plus {gb(RUN_ROOM)} for one run)")

@@ -702,30 +702,113 @@ final class NodeModel: ObservableObject {
     var sessionGapStatus: FfiSessionGapStatus { sessionPages.gapStatus }
     var sessionGapRevision: UInt64 { sessionPages.gapRevision }
     @Published private(set) var sessionGapWorking = false
+    @Published private(set) var sessionHistoryWorking = false
+    /// Serialize control requests, not their subsequent status observation.
+    @Published private(set) var sessionHistoryControlSending = false
+    private var sessionHistoryObservation = UUID()
+    @Published private var sessionHistoryResult: (binding: String, status: FfiHistoryDemandStatus)?
 
-    var sessionGapActionTitle: String? {
-        guard shownSession != nil, sessionPages.instance != nil else { return nil }
-        switch sessionGapStatus {
-        case .recoverable: return "Recover room Session gap"
-        case .recovering: return "Resume saved room Session recovery"
-        case .blocked: return "Retry room Session recovery"
-        case .unavailable: return "Acknowledge unavailable room Session scope"
-        default: return nil
+    private var sessionHistoryBinding: String? {
+        guard let room = roomOnScreen, let s = shownSession,
+              let instance = sessionPages.instance else { return nil }
+        return "\(me)/\(room)/\(roomReadGeneration)/\(nodeObservationEpoch)/\(s.nodeFingerprint)/\(s.sessionId)/\(s.opening)/\(instance.base64EncodedString())"
+    }
+
+    var sessionHistoryStatus: FfiHistoryDemandStatus? {
+        guard sessionHistoryResult?.binding == sessionHistoryBinding else { return nil }
+        return sessionHistoryResult?.status
+    }
+
+    var sessionHistoryRecoveryAvailable: Bool {
+        shownSession?.canDrive == true && shownSession?.nodeFingerprint != me
+            && !sessionReloadNeeded && sessionPages.instance != nil && sessionPages.recoveryBefore != nil
+    }
+
+    /// The author is the conservative donor. No read, render or scroll starts this operation.
+    func requestOlderSessionHistory(action: String = "private-recover") async {
+        guard !sessionHistoryControlSending, action == "cancel" || !sessionHistoryWorking,
+              !sessionGapWorking, !sessionReloadNeeded,
+              let room = roomOnScreen, let s = shownSession, s.canDrive,
+              let instance = sessionPages.instance, let binding = sessionHistoryBinding else { return }
+        guard action != "private-recover" || s.nodeFingerprint != me else { return }
+        let before = sessionEntries.first?.id
+        let request = action == "private-recover" ? nil : sessionHistoryStatus?.request
+        guard action == "private-recover" ? before != nil : request != nil else { return }
+        let actor = me
+        let attempt = begin(action)
+        // A cancel takes over observation immediately; the old poll cannot publish over its result.
+        let observation = UUID()
+        sessionHistoryObservation = observation
+        sessionHistoryWorking = true
+        sessionHistoryControlSending = true
+        timelineFollowingNewest = false
+        func current() -> Bool {
+            sessionHistoryObservation == observation && sessionHistoryBinding == binding
+                && shownSession?.canDrive == true && ended == nil && !Task.isCancelled
+        }
+        defer {
+            if sessionHistoryObservation == observation {
+                sessionHistoryControlSending = false
+                sessionHistoryWorking = false
+            }
+            end(attempt)
+        }
+        do {
+            var status = try await client.roomHistoryDemand(room: room, node: actor,
+                instance: instance, action: action,
+                before: action == "private-recover" ? before : nil,
+                peer: action == "private-recover" ? s.nodeFingerprint : nil,
+                author: action == "private-recover" ? s.nodeFingerprint : nil, request: request)
+            guard current() else { return }
+            sessionHistoryControlSending = false
+            if action != "cancel", let request, status.request != request {
+                throw VoxError.Failed(reason: "The history request changed. Check the saved request before resuming.")
+            }
+            var savedRequest = status.request
+            sessionHistoryResult = (binding, status)
+            guard status.phase != "busy" else { return }
+            while ["preparing", "pending"].contains(status.phase) {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                guard current() else { return }
+                status = try await client.roomHistoryDemand(room: room, node: actor,
+                    instance: instance, action: "status", before: nil, peer: nil, author: nil,
+                    request: nil)
+                guard current() else { return }
+                if let savedRequest, status.request != savedRequest {
+                    throw VoxError.Failed(reason: "The history request changed. Check the saved request before resuming.")
+                }
+                savedRequest = status.request
+                sessionHistoryResult = (binding, status)
+            }
+            guard action != "cancel", let before, current(),
+                  sessionEntries.first?.id == before else { return }
+            let page = try await client.sessionReadOlder(room: room, node: s.nodeFingerprint,
+                sessionId: s.sessionId, before: before)
+            guard current(), sessionPages.older(page, asked: before) else { return }
+            sessionWindowRevision = UUID()
+            await readSession()
+        } catch {
+            guard current() else { return }
+            report(error, operation: action)
         }
     }
 
-    /// Acknowledgement never means recovery. The daemon resolves the exact saved selector.
-    func actOnSessionGap() async {
-        guard !sessionGapWorking, let room = roomOnScreen, let session = shownSession,
-              let instance = sessionPages.instance else { return }
-        let selector: String, acknowledge: Bool
-        switch sessionGapStatus {
-        case let .recoverable(saved), let .recovering(saved), let .blocked(saved, _):
-            selector = saved; acknowledge = false
-        case let .unavailable(saved, _):
-            selector = saved; acknowledge = true
-        default: return
-        }
+    var sessionGapActionTitle: String? {
+        guard shownSession != nil, sessionPages.instance != nil else { return nil }
+        return sessionGapStatus.recoveryActionTitle
+    }
+
+    var sessionGapAcknowledgementAvailable: Bool {
+        shownSession != nil && sessionPages.instance != nil
+            && sessionGapStatus.actionSelector(acknowledge: true) != nil
+    }
+
+    /// Acknowledgement is a separate explicit choice, never inferred from unresolved coverage.
+    func actOnSessionGap(acknowledge: Bool) async {
+        guard !sessionGapWorking, !sessionHistoryWorking,
+              let room = roomOnScreen, let session = shownSession,
+              let instance = sessionPages.instance,
+              let selector = sessionGapStatus.actionSelector(acknowledge: acknowledge) else { return }
         let actor = me, epoch = nodeObservationEpoch, generation = roomReadGeneration
         let operation = acknowledge ? "acknowledge-session-gap" : "recover-session-gap"
         let attempt = begin(operation)
@@ -1742,7 +1825,7 @@ final class NodeModel: ObservableObject {
         defer { if roomHistoryRequest == token { roomHistorySending = false } }
         do {
             let state = try await client.roomHistoryDemand(room: room, node: me, instance: instance,
-                action: action, before: before, request: request)
+                action: action, before: before, peer: nil, author: nil, request: request)
             guard current(), !Task.isCancelled else { return }
             roomHistoryStatus = state
             if ["preparing", "pending"].contains(state.phase) {
@@ -1757,7 +1840,7 @@ final class NodeModel: ObservableObject {
                         do {
                             // Status only: a poll cannot resume or request another quantum.
                             let fresh = try await self.client.roomHistoryDemand(room: room, node: self.me,
-                                instance: instance, action: "status", before: nil, request: nil)
+                                instance: instance, action: "status", before: nil, peer: nil, author: nil, request: nil)
                             guard self.roomHistoryRequest == token, !Task.isCancelled,
                                   self.roomOnScreen == room, self.roomInstance == instance,
                                   self.nodeObservationEpoch == epoch, self.roomReadGeneration == generation,

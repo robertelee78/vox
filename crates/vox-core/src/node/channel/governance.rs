@@ -42,22 +42,6 @@ const CAUSAL_WORK: usize = 64;
 const SOURCE_ROWS: usize = 64;
 const INPUT_BYTES: usize = 1024 * 1024;
 
-/// Recheck the authority generation under the same writer as a derived checkpoint.
-pub(super) fn check_authority_generation_in(
-    batch: &crate::node::store::Batch<'_>,
-    sek: &Sek,
-    room: &Digest32,
-    root: Digest32,
-    now: u64,
-    expected: u64,
-) -> Result<()> {
-    let view = view::View::in_batch(batch, sek, room, root, now)?;
-    if view.authority_generation() != expected {
-        return Err(Error::Profile(REFRESHING));
-    }
-    Ok(())
-}
-
 /// Index a previously verified fork with the same transaction that retains its signed proof.
 /// Different predecessor hashes do not prove a common prefix, so authority is unavailable
 /// from the first sequence until stronger evidence is supplied.

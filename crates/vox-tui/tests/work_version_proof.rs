@@ -2,7 +2,8 @@
 //!
 //! The shipped binary refuses incompatible participants by name without posting work,
 //! keeps conversation usable, and recovers on participation, after bye, and on a
-//! read-only session's next hook turn (#994). Explicit other rules are ignored in the
+//! reader's next explicit public action. Private hooks never refresh participation.
+//! Explicit other rules are ignored in the
 //! board; the exact v0.4.30 package-only claim remains held.
 
 #![cfg(unix)]
@@ -12,7 +13,27 @@ mod support;
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
 
-use support::{post_raw, resource, until, Out, Worker};
+use support::{resource, until, Out, Worker};
+
+/// The stock daemon signs only own public handles. Protocol-stamp fixtures use an
+/// identity introduced by a real public action, not a private SID origin bypass.
+async fn post_raw(worker: &Worker, cid: [u8; 32], text: &str) {
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(text).expect("APPARATUS: version fixture is not JSON");
+    if let Some(source) = envelope["from"]
+        .as_str()
+        .filter(|source| !source.starts_with("ph-"))
+        .map(str::to_owned)
+    {
+        envelope["from"] = support::introduce_public_participant(
+            worker,
+            &vox_core::node::link::b32_encode(&cid),
+            &source,
+        )
+        .into();
+    }
+    support::post_raw(worker, cid, &envelope.to_string()).await;
+}
 
 const RULES: &str = vox_agentcomms::version::CLAIM_RULES;
 
@@ -59,6 +80,11 @@ fn refused_naming(o: &Out, who: &Worker, what: &str) {
 }
 
 fn participant_is(o: &Out, who: &Worker, session: &str, version: &str) -> bool {
+    if !o.ok {
+        return false;
+    }
+    let room = o.json()["room"].as_str().unwrap_or_default().to_owned();
+    let session = support::own_public_participant(who, &room, session);
     o.ok && o.json()["participants"].as_array().is_some_and(|ps| {
         ps.iter()
             .any(|p| p["author"] == who.b32() && p["session"] == session && p["version"] == version)
@@ -119,11 +145,10 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         );
     }
 
-    // ---- (1) missing: an unstamped claim, and a fresh current worker is refused ----
-    // Exactly what a release before ADR-021 wrote for `vox room claim`: no `data.claims`.
+    // ---- (1) unknown: explicit incompatible public protocol evidence ----
     let old_claim = serde_json::json!({
         "v": 1, "type": "claim", "from": "b-old", "body": "claiming old-work",
-        "data": { "resource": "old-work" }
+        "data": { "resource": "old-work", "claims": "banana" }
     })
     .to_string();
     rt.block_on(post_raw(bob, room.cid, &old_claim));
@@ -134,7 +159,7 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         &["room", "read", r, "--json"],
         |o: &Out| {
             o.ok && o.ndjson().iter().any(|x| {
-                x["envelope"]["type"] == "claim" && x["envelope"]["data"]["claims"].is_null()
+                x["envelope"]["type"] == "claim" && x["envelope"]["data"]["claims"] == "banana"
             })
         },
     );
@@ -144,7 +169,7 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         .filter(|x| {
             x["author"] == bob.b32()
                 && x["envelope"]["type"] == "claim"
-                && x["envelope"]["data"]["claims"].is_null()
+                && x["envelope"]["data"]["claims"] == "banana"
         })
         .count();
     eprintln!("[receipt] unstamped claims from bob that reached alice: {unstamped}");
@@ -163,7 +188,7 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         "PRODUCT: alice has never claimed, and `vox room read --json` shows a claim by her"
     );
     let o = alice.vox(Some("a1"), &["room", "claim", r, "new-work"]);
-    refused_naming(&o, bob, "no claim-rules number");
+    refused_naming(&o, bob, &announced("banana", false));
     assert_eq!(
         claims_by(alice, alice, r),
         0,
@@ -185,7 +210,7 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         ],
         Some("starting"),
     );
-    refused_naming(&o, bob, "no claim-rules number");
+    refused_naming(&o, bob, &announced("banana", false));
     let b = alice
         .vox(Some("a1"), &["room", "board", r, "--json"])
         .json();
@@ -198,8 +223,8 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         .and_then(|ps| ps.iter().find(|p| p["author"] == bob.b32()))
         .unwrap_or_else(|| panic!("PRODUCT: board --json has no participants row for bob: {b}"));
     assert_eq!(
-        p["stamp"], "missing",
-        "PRODUCT: board --json must say bob's stamp is missing: {b}"
+        p["stamp"], "unknown",
+        "PRODUCT: board --json must preserve the author's unknown protocol: {b}"
     );
     let hook = alice.vox(
         Some("a1"),
@@ -382,9 +407,12 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         "bob's bye to remove him from the participants",
         &["room", "board", r, "--json"],
         |o| {
-            o.ok && o.json()["participants"]
-                .as_array()
-                .is_some_and(|ps| ps.iter().all(|p| p["author"] != bob.b32()))
+            o.ok && o.json()["participants"].as_array().is_some_and(|ps| {
+                ps.iter().all(|p| {
+                    p["author"] != bob.b32()
+                        || p["session"] != support::own_public_participant(bob, r, "b1")
+                })
+            })
         },
     );
     let o = bob.vox(Some("b1"), &working);
@@ -397,30 +425,22 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         |o| participant_is(o, bob, "b1", RULES),
     );
 
-    // ---- (6) a session that only reads announces the vox it runs now (#994) ----
-    // Bob's session b-reader announced other claim rules before an update and has only read
-    // since. Found 2026-10-20: such a session kept its old stamp for a day after both Macs
-    // updated, and every worker in the room was refused, including the ones that were current.
+    // ---- (6) private reading never refreshes public protocol evidence ----
+    let reader_public = support::introduce_public_participant(bob, r, "b-reader");
     let stale = serde_json::json!({
-        "v": 1, "type": "hello", "from": "b-reader", "body": "a reader's old announcement",
+        "v": 1, "type": "hello", "from": reader_public, "body": "old public protocol",
         "data": { "claims": other.as_str(), "op": "op-reader-old" }
     })
     .to_string();
     rt.block_on(post_raw(bob, room.cid, &stale));
-    let o = until(
+    until(
         alice,
-        Some("a1"),
-        "alice's claim to be refused by bob's stale reader session",
-        &["room", "claim", r, "reader-work"],
-        |o: &Out| o.code == Some(3) && o.stderr.contains("b-reader"),
+        None,
+        "the old public protocol",
+        &["room", "board", r, "--json"],
+        |o| participant_is(o, bob, "b-reader", &other),
     );
-    assert!(
-        o.stderr.contains("let them announce on their next turn")
-            && o.stderr.contains("older than a day no longer counts"),
-        "PRODUCT: the refusal does not say that the stale worker re-announces on its next turn \
-         and that an old announcement lapses (#994): {o:?}"
-    );
-    // The reader's next hook turn, which only reads: it re-announces, without a claim.
+    let before_read = bob.vox(None, &["room", "board", r, "--json"]).json()["position"].clone();
     let hook = bob.vox(
         Some("b-reader"),
         &[
@@ -436,18 +456,14 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
             "b-reader",
         ],
     );
+    assert!(hook.ok, "PRODUCT: private reader hook failed: {hook:?}");
+    let after_read = bob.vox(None, &["room", "board", r, "--json"]);
     assert!(
-        hook.code == Some(0),
-        "PRODUCT: the reader's hook turn failed: {hook:?}"
+        after_read.ok
+            && after_read.json()["position"] == before_read
+            && participant_is(&after_read, bob, "b-reader", &other),
+        "PRODUCT: a private hook published or refreshed public participation: {after_read:?}"
     );
-    until(
-        alice,
-        None,
-        "bob's reader session to announce the current claim rules from its hook turn",
-        &["room", "board", r, "--json"],
-        |o| participant_is(o, bob, "b-reader", RULES),
-    );
-    // A session that never announced stays silent: its hook turn posts no hello.
     let silent = bob.vox(
         Some("b-silent"),
         &[
@@ -463,31 +479,25 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
             "b-silent",
         ],
     );
-    assert!(
-        silent.code == Some(0),
-        "PRODUCT: a silent session's hook turn failed: {silent:?}"
+    assert!(silent.ok, "PRODUCT: silent private hook failed: {silent:?}");
+    let refused = alice.vox(Some("a1"), &["room", "claim", r, "reader-work"]);
+    refused_naming(&refused, bob, &announced(&other, true));
+    bob.vox(
+        Some("b-reader"),
+        &["room", "post", r, "public protocol recovery"],
+    )
+    .expect_ok("explicit public action heals the author's protocol evidence");
+    until(
+        alice,
+        None,
+        "public recovery",
+        &["room", "board", r, "--json"],
+        |o| participant_is(o, bob, "b-reader", RULES),
     );
-    // Bob's row names his latest counted session: still b-reader, so b-silent posted nothing.
-    let board = alice
-        .vox(Some("a1"), &["room", "board", r, "--json"])
-        .json();
-    let bobs = board["participants"]
-        .as_array()
-        .and_then(|ps| ps.iter().find(|p| p["author"] == bob.b32()))
-        .unwrap_or_else(|| {
-            panic!("PRODUCT: board --json has no participants row for bob: {board}")
-        });
+    let recovered = alice.vox(Some("a1"), &["room", "claim", r, "reader-work"]);
     assert!(
-        bobs["session"] == "b-reader" && bobs["version"] == RULES,
-        "PRODUCT: a session that never announced posted a hello from its hook turn (#994): bob's \
-         latest counted session is {} at {}, not b-reader",
-        bobs["session"],
-        bobs["version"]
-    );
-    let o = alice.vox(Some("a1"), &["room", "claim", r, "reader-work"]);
-    assert!(
-        o.ok && o.stdout.contains("you hold reader-work"),
-        "PRODUCT: coordination did not resume once the reader re-announced (#994): {o:?}"
+        recovered.ok,
+        "PRODUCT: explicit public protocol recovery did not permit coordination: {recovered:?}"
     );
 
     // Explicit claim rules win; the exact v0.4.30 package-only claim is retained.
@@ -539,8 +549,8 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
         "PRODUCT: a claim under other claim rules must change nothing: {board}"
     );
     assert!(
-        resource(&board, "legacy-work")
-            .is_some_and(|row| row["state"] == "held" && row["owner_session"] == "legacy-session"),
+        resource(&board, "legacy-work").is_some_and(|row| row["state"] == "held"
+            && row["owner_session"] == support::own_public_participant(bob, r, "legacy-session")),
         "PRODUCT: the v0.4.30 package-stamped claim must remain held: {board}"
     );
 }
@@ -549,137 +559,226 @@ fn claims_use_their_rules_and_keep_the_v0430_package_stamp() {
 #[ignore = "on-demand proof with two networked nodes and production Argon2id; run in release"]
 fn legacy_claim_retry_survives_package_stamp_change() {
     watchdog::arm();
+    let prior = std::env::var("VOX_PRIOR_BINARY")
+        .expect("APPARATUS: this upgrade journey requires VOX_PRIOR_BINARY naming the real prior rules-1 vox executable");
+    assert_ne!(
+        prior,
+        support::VOX,
+        "APPARATUS: prior writer must not be the candidate binary"
+    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .expect("APPARATUS: cannot build runtime");
-    let tmp = tempfile::tempdir().expect("APPARATUS: cannot make scratch directory");
-    let room = rt.block_on(support::room(tmp.path(), &["alice", "bob"]));
-    let (alice, bob) = (&room.workers[0], &room.workers[1]);
-    let r = room.id.as_str();
-    support::register_sending_session(alice, r, "a1");
-
-    let legacy = serde_json::json!({
-        "v": 1, "type": "claim", "from": "a1", "body": "claiming",
-        "data": {"resource": "legacy-retry", "op": "legacy-retry-01", "vox": "0.4.30"}
-    });
-    rt.block_on(post_raw(alice, room.cid, &legacy.to_string()));
-    let before = until(
-        bob,
-        None,
-        "the legacy claim to reach bob",
-        &["room", "read", r, "--json"],
-        |out| {
-            out.ok
-                && out
-                    .ndjson()
-                    .iter()
-                    .any(|row| row["envelope"]["data"]["op"] == "legacy-retry-01")
-        },
+    let tmp = support::diagnostic_tempdir();
+    let mut room = rt.block_on(support::room_as(tmp.path(), &["alice", "bob"], &prior));
+    let r = room.id.clone();
+    let command = |worker: &Worker, source: &str, args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["--session", source]);
+        worker.vox_env(None, &[("PI_SESSION_ID", "")], &args, None)
+    };
+    let mut originals = std::collections::BTreeMap::new();
+    for resource in [
+        "legacy-retry",
+        "legacy-renew",
+        "legacy-release",
+        "legacy-work",
+    ] {
+        let op = format!("{resource}-original");
+        let claim = command(
+            &room.workers[0],
+            "a1",
+            &[
+                "room", "claim", &r, resource, "--ttl", "600", "--op", &op, "--json",
+            ],
+        );
+        claim.expect_ok("the prior binary authors a real legacy holding");
+        originals.insert(resource.to_owned(), claim.json());
+    }
+    command(
+        &room.workers[1],
+        "b1",
+        &["room", "claim", &r, "legacy-reserved", "--ttl", "600"],
+    )
+    .expect_ok("prior writer claims the handoff resource");
+    command(
+        &room.workers[1],
+        "b1",
+        &[
+            "room",
+            "handoff",
+            &r,
+            "legacy-reserved",
+            "--to",
+            &room.workers[0].b32(),
+            "--to-session",
+            "a1",
+            "--ttl",
+            "600",
+        ],
+    )
+    .expect_ok("prior writer reserves work to the actual old source");
+    let old_board = room.workers[0]
+        .vox(None, &["room", "board", &r, "--json"])
+        .json();
+    let before = room.workers[0].vox(None, &["room", "read", &r, "--json"]);
+    before.expect_ok("retain actual signed prior public entries");
+    let old_rows = before.ndjson();
+    assert!(
+        old_rows.iter().any(|row| row["envelope"]["type"] == "claim"
+            && row["envelope"]["from"] == "a1"
+            && row["envelope"]["data"]["claims"] == "1"),
+        "APPARATUS: the prior binary did not author a real SID-owned rules-1 claim: {before:?}"
     );
-    let original = before
-        .ndjson()
+    let old_hashes: std::collections::BTreeSet<_> = old_rows
         .iter()
-        .find(|row| row["envelope"]["data"]["op"] == "legacy-retry-01")
-        .and_then(|row| row["entry_hash"].as_str().map(str::to_owned))
-        .expect("APPARATUS: the legacy claim has no entry hash");
-    let retry = alice.vox(
-        Some("a1"),
+        .filter_map(|row| row["entry_hash"].as_str().map(str::to_owned))
+        .collect();
+    room.upgrade(support::VOX);
+    let (alice, bob) = (&room.workers[0], &room.workers[1]);
+    // A public action establishes the peer's current protocol; no private hook heals it.
+    support::introduce_public_participant(bob, &r, "b1");
+    let alice_public = support::introduce_public_participant(alice, &r, "a1");
+
+    let retry = command(
+        alice,
+        "a1",
         &[
             "room",
             "claim",
-            r,
+            &r,
             "legacy-retry",
+            "--ttl",
+            "600",
             "--op",
-            "legacy-retry-01",
+            "legacy-retry-original",
             "--json",
         ],
     );
+    retry.expect_ok("retry the actual prior operation without republishing its source");
     assert!(
-        retry.ok,
-        "PRODUCT: retry of the v0.4.30 claim was refused: {retry:?}"
-    );
-    let result = retry.json();
-    assert!(
-        result["status"] == "already-posted" && result["entry_hash"] == original,
-        "PRODUCT: retry must return the original claim without posting again: {retry:?}"
-    );
-    let read = alice.vox(None, &["room", "read", r, "--json"]);
-    assert!(
-        read.ok
-            && read
-                .ndjson()
-                .iter()
-                .filter(|row| row["envelope"]["data"]["op"] == "legacy-retry-01")
-                .count()
-                == 1,
-        "PRODUCT: retry must leave exactly one claim: {read:?}"
+        retry.json()["status"] == "already-posted"
+            && retry.json()["entry_hash"] == originals["legacy-retry"]["entry_hash"],
+        "PRODUCT: legacy retry changed its original operation identity: {retry:?}"
     );
 
-    // A concurrent retry may already have been posted before either lookup.
-    let duplicate = serde_json::json!({
-        "v": 1, "type": "claim", "from": "a1", "body": "claiming again",
-        "data": {"resource": "legacy-retry", "op": "legacy-retry-01", "vox": "9.9.9", "claims": RULES}
-    });
-    rt.block_on(post_raw(alice, room.cid, &duplicate.to_string()));
+    command(
+        alice,
+        "a1",
+        &["room", "renew", &r, "legacy-renew", "--json"],
+    )
+    .expect_ok("renew adopts the actual prior holding");
+    command(
+        alice,
+        "a1",
+        &["room", "release", &r, "legacy-release", "--json"],
+    )
+    .expect_ok("release relinquishes the actual prior holding");
+    command(
+        alice,
+        "a1",
+        &[
+            "room",
+            "post",
+            &r,
+            "continuing prior work",
+            "--type",
+            "working",
+            "--work",
+            "legacy-work",
+            "--json",
+        ],
+    )
+    .expect_ok("work continuation adopts without changing the lease");
+    command(
+        alice,
+        "a1",
+        &["room", "claim", &r, "legacy-reserved", "--json"],
+    )
+    .expect_ok("the old exact handoff target continues under its handle");
     let board = until(
         bob,
         None,
-        "the concurrent retry to reach bob",
-        &["room", "read", r, "--json"],
+        "the peer folds real legacy custody adoption",
+        &["room", "board", &r, "--json"],
         |out| {
             out.ok
-                && out
-                    .ndjson()
+                && ["legacy-renew", "legacy-work", "legacy-reserved"]
                     .iter()
-                    .filter(|row| row["envelope"]["data"]["op"] == "legacy-retry-01")
-                    .count()
-                    == 2
+                    .all(|item| {
+                        resource(&out.json(), item)
+                            .is_some_and(|state| state["owner_session"] == alice_public)
+                    })
+                && resource(&out.json(), "legacy-release").is_none()
         },
     );
-    assert!(
-        board
-            .ndjson()
-            .iter()
-            .any(|row| row["op"]["id"] == "legacy-retry-01" && row["op"]["status"] == "duplicate"),
-        "PRODUCT: matching retries must be marked duplicate, not conflicting: {board:?}"
+    let new_board = board.json();
+    for item in ["legacy-renew", "legacy-work"] {
+        let old = resource(&old_board, item).expect("APPARATUS: old holding missing");
+        let new = resource(&new_board, item).expect("PRODUCT: adopted holding missing");
+        for field in ["acquisition", "since_millis", "ttl_secs"] {
+            assert_eq!(
+                new[field], old[field],
+                "PRODUCT: adoption changed {item}'s {field}"
+            );
+        }
+        if item == "legacy-work" {
+            assert_eq!(
+                new["expires_millis"], old["expires_millis"],
+                "PRODUCT: identity-only adoption extended or shortened the original lease"
+            );
+        }
+    }
+    let after = alice.vox(None, &["room", "read", &r, "--json"]);
+    after.expect_ok("inspect the actual post-upgrade public stream");
+    let rows = after.ndjson();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["envelope"]["data"]["op"] == "legacy-retry-original")
+            .count(),
+        1,
+        "PRODUCT: retry appended another legacy operation: {after:?}"
     );
-    let board = bob.vox(None, &["room", "board", r, "--json"]);
     assert!(
-        board.ok
-            && resource(&board.json(), "legacy-retry").is_some_and(|row| row["state"] == "held"),
-        "PRODUCT: the matching retries must leave the claim held: {board:?}"
+        rows.iter()
+            .filter(|row| row["entry_hash"]
+                .as_str()
+                .is_some_and(|hash| !old_hashes.contains(hash)))
+            .all(|row| row["envelope"]["from"] != "a1"
+                && row["envelope"]["from"] != "b1"
+                && row["envelope"]["data"].get("session").is_none()),
+        "PRODUCT: a new public entry republished a private source after upgrade: {after:?}"
     );
 
-    let foreign = serde_json::json!({
-        "v": 1, "type": "claim", "from": "a1", "body": "foreign rules",
-        "data": {"resource": "foreign-retry", "op": "foreign-retry-01", "vox": "0.4.30", "claims": another_rules_number()}
+    // A handle-owned acquisition is not eligible for the legacy cutover again.
+    let held = resource(&new_board, "legacy-work").expect("PRODUCT: adopted work absent");
+    let forged = serde_json::json!({
+        "v":1, "type":"claim", "from":alice_public, "body":"invalid second adoption",
+        "data":{"claims":RULES,"op":"reject-second-adoption","resource":"legacy-work",
+            "adopt_acquisition":held["acquisition"]}
     });
-    rt.block_on(post_raw(alice, room.cid, &foreign.to_string()));
-    let read = alice.vox(None, &["room", "read", r, "--json"]);
+    let mut client = rt
+        .block_on(support::attach::paths_client(&alice.paths))
+        .expect("APPARATUS: cannot connect the candidate's local IPC");
+    let refused = rt.block_on(client.request(&vox_core::node::ipc::Request::Post {
+        channel_id: room.cid,
+        text: forged.to_string(),
+        card: false,
+    }));
+    assert!(matches!(refused, Ok(vox_core::node::ipc::Frame::Ok)),
+        "PRODUCT: the original locally owned witness could not reach canonical validation: {refused:?}");
+    let rejected = alice.vox(None, &["room", "board", &r, "--json"]);
+    rejected.expect_ok("read the canonical rejection of a second adoption");
     assert!(
-        read.ok
-            && read
-                .ndjson()
-                .iter()
-                .any(|row| row["envelope"]["data"]["op"] == "foreign-retry-01"),
-        "APPARATUS: foreign-rules claim not staged: {read:?}"
-    );
-    let refused = alice.vox(
-        Some("a1"),
-        &[
-            "room",
-            "claim",
-            r,
-            "foreign-retry",
-            "--op",
-            "foreign-retry-01",
-            "--json",
-        ],
-    );
-    assert!(
-        refused.code == Some(4) && refused.stderr.contains("conflicts"),
-        "PRODUCT: the same op under different claim rules must still be refused: {refused:?}"
+        rejected.json()["violations"].as_array().is_some_and(|violations| violations.iter()
+            .any(|violation| violation["type"] == "claim"
+                && violation["outcome"]["invalid"].as_str().is_some_and(|reason| reason.contains("legacy acquisition"))))
+            && resource(&rejected.json(), "legacy-work")
+                .is_some_and(|state| state["owner_session"] == alice_public
+                    && state["acquisition"] == held["acquisition"]
+                    && state["expires_millis"] == held["expires_millis"]),
+        "PRODUCT: a handle-owned acquisition was adopted again or lost its original lease: {rejected:?}"
     );
 }

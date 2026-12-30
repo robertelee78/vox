@@ -78,6 +78,13 @@ pub struct KeyPackage {
     pub sealed: Vec<u8>,
 }
 
+/// Only the authenticated private-control ingress may select this opening path.
+pub(crate) enum PrivateOpening {
+    Opened(Box<Skdm>),
+    UnknownPrekey,
+    CannotOpen,
+}
+
 impl KeyPackage {
     /// Seal `skdm` to the member whose published bundle is `bundle`.
     ///
@@ -193,6 +200,66 @@ impl KeyPackage {
             ctx.floor,
         )?;
         self.open(&mut session, now_ms)
+    }
+
+    /// Open an authenticated original private Delivery, never selecting a namespace by ID.
+    /// The caller must save iff `private_needs_save`, including after any error, before
+    /// returning this result. Trust, recipient and current policy are checked by its owner.
+    pub(crate) fn open_private_with_ring(
+        &self,
+        author: &Digest32,
+        ring: &mut crate::node::prekeys::PrekeyRing,
+        ctx: &JoinContext,
+        now_ms: u64,
+    ) -> Result<PrivateOpening> {
+        use crate::node::prekeys::OneTimeUse;
+        if !self.opens() {
+            return Ok(PrivateOpening::CannotOpen);
+        }
+        let initial = self.initial_message()?;
+        if initial.channel_id != ctx.channel_id
+            || initial.epoch != ctx.epoch
+            || initial.suite_id != ctx.suite_id
+        {
+            return Ok(PrivateOpening::CannotOpen);
+        }
+        let Some(id) = initial.one_time_prekey_id else {
+            return Ok(PrivateOpening::CannotOpen);
+        };
+        let mut reuse = crate::pairwise::OtpReuseTracker::new();
+        match ring.use_private_one_time(author, id, now_ms) {
+            OneTimeUse::Fresh => {}
+            OneTimeUse::Reused => {
+                reuse.observe(id);
+            }
+            OneTimeUse::Unknown => return Ok(PrivateOpening::UnknownPrekey),
+        }
+        let Some(signed_prekey) = ring.private_signed_prekey_for(initial.signed_prekey_id) else {
+            return Ok(PrivateOpening::UnknownPrekey);
+        };
+        let Some(one_time_prekey) = ring.private_consumed_one_time(author, id, now_ms) else {
+            return Ok(PrivateOpening::UnknownPrekey);
+        };
+        let prekeys = crate::pairwise::ResponderPrekeys {
+            identity_dh_key: ring.identity_dh(),
+            signed_prekey,
+            one_time_prekey: Some(one_time_prekey),
+        };
+        let mut session = match Session::accept(
+            &initial,
+            &prekeys,
+            &ctx.channel_id,
+            ctx.epoch,
+            &mut reuse,
+            ctx.floor,
+        ) {
+            Ok(session) => session,
+            Err(_) => return Ok(PrivateOpening::CannotOpen),
+        };
+        Ok(match self.open(&mut session, now_ms) {
+            Ok(skdm) => PrivateOpening::Opened(Box::new(skdm)),
+            Err(_) => PrivateOpening::CannotOpen,
+        })
     }
 
     /// The framed entry payload.

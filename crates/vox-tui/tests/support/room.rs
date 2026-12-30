@@ -1155,6 +1155,48 @@ pub fn resource<'a>(board: &'a serde_json::Value, r: &str) -> Option<&'a serde_j
         .find(|x| x["resource"] == r)
 }
 
+/// Introduce a public coordination identity through the real CLI, not a private hook.
+pub fn introduce_public_participant(w: &Worker, room: &str, source: &str) -> String {
+    let out = w.vox_env(
+        None,
+        &[("PI_SESSION_ID", "")],
+        &[
+            "room",
+            "post",
+            room,
+            "public coordination participant",
+            "--type",
+            "hello",
+            "--session",
+            source,
+            "--json",
+        ],
+        None,
+    );
+    out.expect_ok("introduce the proof's public participant");
+    own_public_participant(w, room, source)
+}
+
+/// Read an already introduced source's public identity through the shipped board result.
+pub fn own_public_participant(w: &Worker, room: &str, source: &str) -> String {
+    let out = w.vox_env(
+        None,
+        &[("PI_SESSION_ID", "")],
+        &["room", "board", room, "--session", source, "--json"],
+        None,
+    );
+    out.expect_ok("read the proof's own public participant");
+    let participant = out.json()["me"]["session"]
+        .as_str()
+        .expect("PRODUCT: board omitted its own public identity")
+        .to_owned();
+    assert!(
+        !participant.is_empty() && participant != source,
+        "PRODUCT: public identity is missing or exposes private source {source}: {out:?}"
+    );
+    participant
+}
+
 /// Post raw text straight onto the control socket, as a peer speaking the protocol
 /// does — for writing exactly what another, older or foreign, binary would write.
 pub async fn post_raw(w: &Worker, cid: [u8; 32], text: &str) {

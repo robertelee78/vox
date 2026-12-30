@@ -24,6 +24,7 @@ pub(crate) enum Preparation {
 
 enum Work {
     Restore,
+    AuthorIndex,
     Controls,
     FloorReplay,
     Legacy,
@@ -35,46 +36,37 @@ enum Work {
         wire: Vec<u8>,
         authority: Option<TrustNonce>,
     },
+    PrivateControl {
+        wire: Vec<u8>,
+        carrier: Digest32,
+        authority: TrustNonce,
+    },
     #[cfg(feature = "authority-candidate")]
     CurrentSources {
         author: Digest32,
         membership: u64,
         head: crate::log::history::HeadTarget,
-        sources: Vec<crate::node::sessionstream::current::GenerationSources>,
+        sources: Vec<crate::node::sessionstream::scoped::GenerationSources>,
         authority: TrustNonce,
         restart_unavailable: bool,
     },
     Check {
         wire: Vec<u8>,
-        preview: bool,
         current_floor: Option<(u64, u64)>,
     },
     Cached {
         hash: Digest32,
         at: u64,
     },
-    Serve(serve::Serving),
-    Discover(serve::Discovery),
+    ScopedServe(serve::ScopedServing),
     Admit(serve::MediaAdmission),
-    PullCursor {
-        peer: Digest32,
-        cursor: Cursor,
-        cursors: BTreeMap<Digest32, Cursor>,
-        demands: BTreeMap<Digest32, PullDemand>,
-        incarnation: Option<Digest32>,
-        binding: Digest32,
-        authority: TrustNonce,
-        authority_generation: Option<u64>,
-        automatic: bool,
-        notice: Option<String>,
-        live: Option<session_gap::LiveBoundary>,
-    },
-    GapCheckpoint {
-        bounds: crate::node::history_demand::Bounds,
-        plan: crate::node::history_demand::PrivatePlan,
-        authority: TrustNonce,
-        authority_generation: u64,
+    AuthorGap {
+        selector: [u8; 16],
+        expected_generation: u64,
+        author: Digest32,
+        finish: Option<String>,
         instance: [u8; 16],
+        authority: TrustNonce,
     },
 }
 
@@ -86,27 +78,6 @@ struct LegacyCursor {
 }
 
 type ReceiverQuery = ((Digest32, u64), Option<u64>);
-type PullCursorCheckpoint = (
-    Digest32,
-    Cursor,
-    BTreeMap<Digest32, PullDemand>,
-    bool,
-    Option<String>,
-);
-pub(crate) type LivePullCursorRequest = (
-    Digest32,
-    Cursor,
-    u64,
-    TrustNonce,
-    Vec<(Locator, CheckedRecord, Option<Digest32>)>,
-    bool,
-    Option<(u64, u64)>,
-    Option<Digest32>,
-    Digest32,
-    bool,
-    Option<(u64, u64)>,
-);
-
 #[derive(Default)]
 struct LegacyReceiverInput {
     presence: Option<((Digest32, u64), bool)>,
@@ -161,11 +132,6 @@ pub(crate) struct PendingUpgrade {
     invalid: Vec<(Digest32, String)>,
     receive_persisting: bool,
     maintenance: bool,
-    /// A read-only step (a teller's looking discovery quantum): permission preparation is only
-    /// looked at, never stepped, and nothing is written; it holds no publication ownership.
-    read_only: bool,
-    cursor: Option<PullCursorCheckpoint>,
-    incarnation: Option<Digest32>,
     wait: Option<UpgradeWait>,
     gap_changed: bool,
     #[cfg(feature = "authority-candidate")]
@@ -176,45 +142,27 @@ pub(crate) struct PendingUpgrade {
     current_sources_unavailable: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CheckedRecord {
-    hash: Digest32,
-    author_id: Digest32,
-    chain_id: u64,
-    allowed: bool,
-    evidence: PullEvidence,
-}
-
 pub(crate) struct Saved {
     pub(crate) advance: SessionAdvance,
     pub(crate) wait: Option<UpgradeWait>,
-    pub(crate) received: Option<Digest32>,
     pub(crate) session_rendered: usize,
-    pub(crate) preview: Option<Option<SessionRow>>,
-    pub(crate) checked_wire: Option<Vec<u8>>,
-    #[cfg(feature = "authority-candidate")]
-    pub(crate) current_sources: bool,
     #[cfg(feature = "authority-candidate")]
     pub(crate) current_sources_changed: bool,
-    #[cfg(feature = "authority-candidate")]
-    pub(crate) current_source_unavailable: Option<u64>,
-    checked_record: Option<CheckedRecord>,
-    checked_invalid: bool,
-    checked_unknown: bool,
+    checked_record: bool,
     pub(crate) cached: Option<bool>,
-    pub(crate) cursor_committed: bool,
-    pub(crate) gap_checkpoint: Option<(
-        crate::node::history_demand::Bounds,
-        crate::node::history_demand::PrivatePlan,
-    )>,
-    pub(crate) page: Option<Page>,
+    pub(crate) author_gap: Option<session_gap::GapRequest>,
+    pub(crate) scoped_page: Option<serve::ScopedPage>,
     /// An image request's decision: what the admitted record's body may not outlive, or none.
     pub(crate) admitted: Option<Option<crate::node::sessionstream::Expiring>>,
-    /// One discovery quantum's outcome (`serve::Discovered`).
-    pub(crate) discovered: Option<serve::Discovered>,
     /// An author's Session controls became current in this step (`Work::Controls` completed
     /// its control frontier): its installer raises permission news, once.
     pub(crate) controls_ready: bool,
+}
+
+impl Saved {
+    pub(crate) fn record_authorized(&self) -> bool {
+        self.checked_record
+    }
 }
 
 pub(crate) struct CompletedUpgrade {
@@ -334,6 +282,12 @@ impl ChannelState {
             }
         } else if self.private_sessions.pending_active {
             Work::Replay
+        } else if !finish_initial
+            && !private_index::author_ready(&store.snapshot()?, &self.sek, &self.channel_id)?
+        {
+            // Catch up only after already-runnable private control/current work. This
+            // independent derived marker never holds public-room publication or chat.
+            Work::AuthorIndex
         } else {
             // A proof's removal hold (`test-knobs` only) leaves an expired item stored: the
             // room's Session work completes without waiting for its removal, as it would once
@@ -416,6 +370,36 @@ impl ChannelState {
         self.prepare_private_component(store, owner, now, false, Work::Receive { wire, authority })
     }
 
+    pub(crate) fn prepare_pending_private_control(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        wire: Vec<u8>,
+        carrier: Digest32,
+        now: crate::time::Ms,
+        authority: TrustNonce,
+    ) -> Result<Box<PendingUpgrade>> {
+        if self.poisoned.get() {
+            return Err(self.save_failure());
+        }
+        self.require_governance_ready(store, now)?;
+        if wire.len() > super::super::private_policy::MAX_CONTROL {
+            return Err(Error::SizeLimitExceeded("private Session control"));
+        }
+        self.prepare_scoped_probe(store, self.channel_id, self.epoch, &carrier)?;
+        self.prepare_private_component(
+            store,
+            owner,
+            now,
+            false,
+            Work::PrivateControl {
+                wire,
+                carrier,
+                authority,
+            },
+        )
+    }
+
     fn prepare_private_component(
         &mut self,
         store: &Arc<Store>,
@@ -443,14 +427,13 @@ impl ChannelState {
         if matches!(
             &work,
             Work::Receive { .. }
+                | Work::PrivateControl { .. }
                 | Work::Check { .. }
-                | Work::Serve(_)
-                | Work::Discover(_)
+                | Work::ScopedServe(_)
                 | Work::Admit(_)
                 | Work::Legacy
                 | Work::Replay
-                | Work::PullCursor { .. }
-                | Work::GapCheckpoint { .. }
+                | Work::AuthorGap { .. }
         ) {
             let snapshot = store.snapshot()?;
             let view =
@@ -515,17 +498,17 @@ impl ChannelState {
             drive_input: if matches!(
                 &work,
                 Work::Restore
+                    | Work::AuthorIndex
+                    | Work::PrivateControl { .. }
                     | Work::Controls
                     | Work::FloorReplay
                     | Work::Legacy
                     | Work::ScheduleReplay {
                         replay: Ok(false) | Err(_)
                     }
-                    | Work::Serve(_)
-                    | Work::Discover(_)
+                    | Work::ScopedServe(_)
                     | Work::Admit(_)
-                    | Work::PullCursor { .. }
-                    | Work::GapCheckpoint { .. }
+                    | Work::AuthorGap { .. }
             ) {
                 None
             } else {
@@ -551,7 +534,6 @@ impl ChannelState {
                     | Work::Replay
                     | Work::ScheduleReplay { .. }
             ),
-            read_only: matches!(&work, Work::Discover(discovery) if discovery.looks()),
             expiry_allowed: match &work {
                 Work::ScheduleReplay { replay: Ok(true) } => true,
                 Work::Receive { .. } | Work::Replay => {
@@ -578,8 +560,6 @@ impl ChannelState {
             news: Vec::new(),
             invalid: Vec::new(),
             receive_persisting: false,
-            cursor: None,
-            incarnation: None,
             wait: None,
             gap_changed: false,
             #[cfg(feature = "authority-candidate")]
@@ -658,16 +638,6 @@ impl ChannelState {
         if pending.gap_changed {
             self.note_session_gap_changed();
         }
-        if let Some((peer, cursor, demands, _, notice)) = pending.cursor {
-            self.private_sessions.cursors.insert(peer, cursor);
-            self.private_sessions.demands = demands;
-            if let Some(notice) = notice {
-                self.set_aside.push(notice);
-            }
-        }
-        if let Some(incarnation) = pending.incarnation {
-            self.private_sessions.incarnation = Some(incarnation);
-        }
         #[cfg(feature = "authority-candidate")]
         if pending.current_sources_unavailable.is_some() {
             self.set_aside.push(
@@ -730,47 +700,57 @@ impl PendingUpgrade {
         check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> CompletedUpgrade {
         let sek = self.sek.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sek.with(|sek| {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sek.with(|sek| {
                 if let Some(input) = self.drive_input.take() {
                     self.drive = DriveState::from_state(&input)?;
                 }
                 let work = std::mem::replace(&mut self.work, Work::Controls);
-                let mut preview = None;
-                let mut cursor_committed = false;
-                let mut gap_checkpoint = None;
+                let mut author_gap = None;
                 let mut cached = None;
-                let mut checked_wire = None;
-                let mut checked_record = None;
-                let mut checked_invalid = false;
-                let mut checked_unknown = false;
-                let mut page = None;
+                let mut checked_record = false;
+                let mut scoped_page = None;
                 let mut admitted = None;
-                let mut discovered = None;
-                let (advance, received) = match work {
-                    Work::Restore => (self.restore(store, sek)?, None),
-                    Work::Controls => (self.controls(store, sek)?, None),
-                    Work::FloorReplay => (self.floor_sources(store, sek)?, None),
-                    Work::Legacy => (self.legacy(store, sek, &check)?, None),
-                    Work::Replay => (self.replay(store, sek)?, None),
+                let advance = match work {
+                    Work::Restore => self.restore(store, sek)?,
+                    Work::AuthorIndex => {
+                        let mut batch = store.batch()?;
+                        batch.derived();
+                        check(&batch)?;
+                        private_index::advance_author_index(&mut batch, sek, &self.room)?;
+                        batch.commit()?;
+                        SessionAdvance::Advanced
+                    }
+                    Work::Controls => self.controls(store, sek)?,
+                    Work::FloorReplay => self.floor_sources(store, sek)?,
+                    Work::Legacy => self.legacy(store, sek, &check)?,
+                    Work::Replay => self.replay(store, sek)?,
                     Work::ScheduleReplay { replay } => {
                         let mut next = self.progress.clone();
                         next.pending = true;
                         next.pending_after = None;
                         next.pending_through = next.next;
                         self.progress(store, sek, next)?;
-                        (
-                            if replay? {
-                                self.replay(store, sek)?
-                            } else {
-                                SessionAdvance::Advanced
-                            },
-                            None,
-                        )
+                        if replay? {
+                            self.replay(store, sek)?
+                        } else {
+                            SessionAdvance::Advanced
+                        }
                     }
                     Work::Receive { wire, authority } => {
-                        let hash = self.receive(store, sek, &wire, authority)?;
-                        (SessionAdvance::Advanced, Some(hash))
+                        self.receive(store, sek, &wire, authority)?;
+                        SessionAdvance::Advanced
+                    }
+                    Work::PrivateControl {
+                        wire,
+                        carrier,
+                        authority,
+                    } => {
+                        self.install_private_control(
+                            store, sek, &wire, carrier, authority, &check,
+                        )?;
+                        SessionAdvance::Advanced
                     }
                     #[cfg(feature = "authority-candidate")]
                     Work::CurrentSources {
@@ -951,76 +931,29 @@ impl PendingUpgrade {
                                     unavailable.then_some(target_generation);
                             }
                         }
-                        (
-                            if self.current_sources_changed || preparation_advanced {
-                                SessionAdvance::Advanced
-                            } else {
-                                SessionAdvance::Waiting
-                            },
-                            None,
-                        )
+                        if self.current_sources_changed || preparation_advanced {
+                            SessionAdvance::Advanced
+                        } else {
+                            SessionAdvance::Waiting
+                        }
                     }
                     Work::Check {
                         wire,
-                        preview: want_preview,
                         current_floor,
                     } => {
                         let record = Record::read(&wire)?;
                         let author = record.message.header.author_id;
-                        checked_unknown = !self.authors.contains_key(&author);
                         let verified = self
                             .authors
                             .get(&author)
                             .is_some_and(|key| record.verify(&self.room, key).is_ok());
-                        if !verified {
-                            if want_preview {
-                                return Err(Error::StreamRefused(
-                                    "private Session signature invalid",
-                                ));
-                            }
-                            checked_invalid = true;
-                        } else if record.message.header.iteration
-                            >= crate::group::state::ROTATE_AFTER_MESSAGES
-                        {
-                            if want_preview {
-                                return Err(Error::MalformedBundle(
-                                    "private drive iteration exceeds rotation bound",
-                                ));
-                            }
+                        if verified && record.message.header.iteration
+                            >= crate::group::state::ROTATE_AFTER_MESSAGES {
                             self.invalid.push((
                                 record.hash(),
                                 "private drive iteration exceeds rotation bound".into(),
                             ));
-                            checked_invalid = true;
-                        } else {
-                            let snapshot = store.snapshot()?;
-                            let view = governance::View::pinned(
-                                &snapshot, sek, &self.room, self.root, self.now,
-                            )?;
-                            let floor_revision = floor_index::author(
-                                entry_store::Transaction::Snapshot(&snapshot),
-                                sek,
-                                &self.room,
-                                &author,
-                            )?
-                            .revision;
-                            let evidence = PullEvidence {
-                                floor_revision,
-                                authority_generation: view.authority_generation(),
-                                membership: self.memberships.get(&self.me).copied().unwrap_or(0),
-                                release: self
-                                    .drive
-                                    .receivers
-                                    .get(&(author, record.message.header.chain_id))
-                                    .map_or([0; 32], |receiver| {
-                                        receiver.history_release_binding().1
-                                    }),
-                                trust: store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                                    crate::node::trust::TRUST_META_KEY,
-                                )?,
-                            };
-                            drop(view);
-                            drop(snapshot);
+                        } else if verified {
                             let permitted = self.permitted(store, sek, &record);
                             #[cfg(feature = "authority-candidate")]
                             let permitted =
@@ -1048,35 +981,9 @@ impl PendingUpgrade {
                                 }
                                 Err(error) => return Err(error),
                             };
-                            if want_preview {
-                                preview = Some(if !allowed {
-                                    None
-                                } else {
-                                    match self.preview(store, sek, &record) {
-                                        Ok(row) => row,
-                                        Err(Error::SignatureInvalid)
-                                        | Err(Error::MalformedBundle(
-                                            "group skipped-key cache full",
-                                        ))
-                                        | Err(Error::MalformedBundle(
-                                            "group skip gap exceeds MAX_SKIP",
-                                        )) => None,
-                                        Err(error) => return Err(error),
-                                    }
-                                });
-                            } else {
-                                let header = &record.message.header;
-                                checked_record = Some(CheckedRecord {
-                                    hash: record.hash(),
-                                    author_id: header.author_id,
-                                    chain_id: header.chain_id,
-                                    allowed,
-                                    evidence,
-                                });
-                            }
+                            checked_record = allowed;
                         }
-                        checked_wire = Some(wire);
-                        (SessionAdvance::Waiting, None)
+                        SessionAdvance::Waiting
                     }
                     Work::Cached { hash, at } => {
                         let snapshot = store.snapshot()?;
@@ -1100,126 +1007,86 @@ impl PendingUpgrade {
                                 None => false,
                             },
                         );
-                        (SessionAdvance::Waiting, None)
+                        SessionAdvance::Waiting
                     }
-                    Work::Serve(serving) => {
-                        page = Some(self.serve(store, sek, serving, &check)?);
-                        (SessionAdvance::Waiting, None)
-                    }
-                    Work::Discover(discovery) => {
-                        discovered = Some(self.discover(store, sek, discovery, &check)?);
-                        (SessionAdvance::Waiting, None)
+                    Work::ScopedServe(serving) => {
+                        scoped_page = Some(self.serve_scoped(store, sek, serving)?);
+                        SessionAdvance::Waiting
                     }
                     Work::Admit(admission) => {
                         admitted = Some(self.admit(store, sek, &admission)?);
-                        (SessionAdvance::Waiting, None)
+                        SessionAdvance::Waiting
                     }
-                    Work::PullCursor {
-                        peer,
-                        cursor,
-                        cursors,
-                        demands,
-                        incarnation,
-                        binding,
-                        authority,
-                        authority_generation,
-                        automatic,
-                        notice,
-                        live,
-                    } => {
-                        if self.removed.contains(&peer) || self.removed.contains(&self.me) {
-                            return Err(Error::StreamRefused("private Session room unavailable"));
-                        }
-                        self.save_cursor(
-                            store,
-                            sek,
-                            &cursors,
-                            &demands,
-                            (incarnation, binding),
-                            (Some(authority), authority_generation),
-                            live.as_ref(),
-                            &check,
-                        )?;
-                        self.gap_changed = live.as_ref().is_some_and(|live| live.after > 0);
-                        self.cursor = Some((peer, cursor, demands, automatic, notice));
-                        cursor_committed = true;
-                        (SessionAdvance::Advanced, None)
-                    }
-                    Work::GapCheckpoint {
-                        bounds,
-                        plan,
-                        authority,
-                        authority_generation,
+                    Work::AuthorGap {
+                        selector,
+                        expected_generation,
+                        author,
+                        finish,
                         instance,
+                        authority,
                     } => {
                         let mut batch = store.batch()?;
                         batch.derived();
                         check(&batch)?;
                         governance::check_removal_generation_in(
-                            &batch,
-                            sek,
-                            &self.room,
-                            self.removal_generation,
+                            &batch, sek, &self.room, self.removal_generation,
                         )?;
-                        governance::check_authority_generation_in(
-                            &batch,
-                            sek,
-                            &self.room,
-                            self.root,
-                            self.now,
-                            authority_generation,
-                        )?;
-                        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                            crate::node::trust::TRUST_META_KEY,
-                        )? != authority
-                            || self
-                                .index
-                                .view(Transaction::Batch(&batch), sek, &self.room)?
-                                .sparse_history_instance()
-                                != instance
+                        if self.removed.contains(&author) || self.removed.contains(&self.me)
+                            || batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                                crate::node::trust::TRUST_META_KEY,
+                            )? != authority
+                            || self.index.view(Transaction::Batch(&batch), sek, &self.room)?
+                                .sparse_history_instance() != instance
                         {
                             return Err(Error::StreamRefused(TRUST_CHANGED));
                         }
-                        let next =
-                            session_gap::checkpoint_in(&mut batch, sek, &self.room, bounds, plan)?;
-                        self.receive_persisting = true;
-                        batch.commit()?;
-                        self.receive_persisting = false;
-                        self.gap_changed = true;
-                        gap_checkpoint = Some(next);
-                        (SessionAdvance::Advanced, None)
+                        let changed = if let Some(reason) = finish {
+                            session_gap::finish_author_recovery_in(
+                                &mut batch, sek, &self.room,
+                                session_gap::GapRequest {
+                                    selector, generation: expected_generation, complete: false,
+                                },
+                                author, instance, &reason,
+                            )?
+                        } else {
+                            author_gap = Some(session_gap::begin_author_recovery_in(
+                                &mut batch, sek, &self.room, selector, expected_generation,
+                                author, instance,
+                            )?);
+                            true
+                        };
+                        if changed {
+                            check(&batch)?;
+                            governance::check_removal_generation_in(
+                                &batch, sek, &self.room, self.removal_generation,
+                            )?;
+                            self.receive_persisting = true;
+                            batch.commit()?;
+                            self.receive_persisting = false;
+                            self.gap_changed = true;
+                        }
+                        SessionAdvance::Advanced
                     }
                 };
                 Ok(Saved {
                     advance,
                     wait: self.wait,
-                    received,
-                    preview,
-                    checked_wire,
-                    #[cfg(feature = "authority-candidate")]
-                    current_sources: true,
                     #[cfg(feature = "authority-candidate")]
                     current_sources_changed: self.current_sources_changed,
-                    #[cfg(feature = "authority-candidate")]
-                    current_source_unavailable: self.current_sources_unavailable,
                     checked_record,
-                    checked_invalid,
-                    checked_unknown,
                     cached,
-                    cursor_committed,
-                    gap_checkpoint,
-                    page,
+                    author_gap,
+                    scoped_page,
                     admitted,
-                    discovered,
                     controls_ready: self.controls_ready,
                     session_rendered: self.news.len(),
                 })
             })
-        }))
-        .unwrap_or_else(|_| {
-            self.receive_persisting = true;
-            Err(Error::Profile("private upgrade worker stopped"))
-        });
+            }))
+            .unwrap_or_else(|_| {
+                self.receive_persisting = true;
+                Err(Error::Profile("private upgrade worker stopped"))
+            });
         CompletedUpgrade {
             pending: self,
             result,
@@ -1607,6 +1474,217 @@ impl PendingUpgrade {
         self.legacy = Some(work);
         Ok(SessionAdvance::Advanced)
     }
+    fn install_private_control(
+        &mut self,
+        store: &Store,
+        sek: &Sek,
+        wire: &[u8],
+        carrier: Digest32,
+        authority: TrustNonce,
+        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+    ) -> Result<()> {
+        use super::super::private_policy::{Body, Control};
+        use super::super::session_projection::private_controls::{self, Slot};
+        let control = Control::read(wire)?;
+        let key = self
+            .authors
+            .get(&control.author)
+            .ok_or(Error::StreamRefused("private Session author unavailable"))?;
+        if control.room != self.room
+            || control.epoch != self.epoch
+            || self.removed.contains(&carrier)
+            || !self.memberships.contains_key(&carrier)
+            || self.removed.contains(&control.author)
+            || self.removed.contains(&self.me)
+            || self.me_left
+            || !self.settled
+            || self.memberships.get(&control.author) != Some(&control.author_membership)
+        {
+            return Err(Error::StreamRefused("private Session author unavailable"));
+        }
+        let slot = match &control.body {
+            Body::State { holders, .. }
+                if holders.get(&self.me).is_some_and(|grant| {
+                    self.memberships.get(&self.me) == Some(&grant.membership)
+                }) && (carrier == control.author
+                    || holders.get(&carrier).is_some_and(|grant| {
+                        self.memberships.get(&carrier) == Some(&grant.membership)
+                    })) =>
+            {
+                Slot::Current {
+                    author: control.author,
+                    recipient: self.me,
+                }
+            }
+            Body::Denial {
+                recipient,
+                membership,
+            } if *recipient == self.me
+                && carrier == control.author
+                && self.memberships.get(&self.me) == Some(membership) =>
+            {
+                Slot::Current {
+                    author: control.author,
+                    recipient: self.me,
+                }
+            }
+            Body::Delivery {
+                recipient, mark, ..
+            } => Slot::Delivery {
+                author: control.author,
+                recipient: *recipient,
+                generation: mark.generation,
+            },
+            _ => return Err(Error::StreamRefused("private Session control unavailable")),
+        };
+        let snapshot = store.snapshot()?;
+        let previous = private_controls::read(&snapshot, sek, &self.room, slot)?;
+        if let Some(previous) = &previous {
+            if previous.control.hash() == control.hash() {
+                return Ok(());
+            }
+            if previous.control.author_membership == control.author_membership {
+                if previous.control.revision > control.revision {
+                    return Ok(());
+                }
+                if previous.control.revision == control.revision
+                    && !matches!((&previous.control.body, &control.body),
+                        (Body::Delivery { recipient: a, grant: ga, mark: ma, .. },
+                         Body::Delivery { recipient: b, grant: gb, mark: mb, .. })
+                        if a == b && ga == gb && ma == mb)
+                {
+                    return Err(Error::StreamRefused("conflicting private Session control"));
+                }
+            }
+        }
+        let policy = if let Body::Delivery { recipient, .. } = &control.body {
+            let policy = private_controls::read(
+                &snapshot,
+                sek,
+                &self.room,
+                Slot::Current {
+                    author: control.author,
+                    recipient: self.me,
+                },
+            )?
+            .ok_or(Error::StreamRefused("private Session policy unavailable"))?;
+            if policy.control.author_membership != control.author_membership
+                || !policy
+                    .control
+                    .current_holder(&carrier, |peer| self.memberships.get(peer).copied())
+                || !policy
+                    .control
+                    .current_holder(&self.me, |peer| self.memberships.get(peer).copied())
+                || !policy
+                    .control
+                    .current_holder(recipient, |peer| self.memberships.get(peer).copied())
+                || policy.control.revision < control.revision
+            {
+                return Err(Error::StreamRefused("private Session control unavailable"));
+            }
+            Some(policy)
+        } else {
+            None
+        };
+        let control = control.verify(&self.room, self.epoch, key)?;
+        if let (Some(policy), Body::Delivery { recipient, .. }) = (&policy, &control.body) {
+            if !policy.control.accepts_delivery(&control, recipient) {
+                return Err(Error::StreamRefused("private Session delivery unavailable"));
+            }
+        }
+        let skip_empty_foreign_delivery = matches!(
+            (&policy, &control.body),
+            (
+                Some(policy),
+                Body::Delivery {
+                    recipient,
+                    mark,
+                    ..
+                }
+            ) if *recipient != self.me
+                && matches!(
+                    &policy.control.body,
+                    Body::State { effective, .. } if mark.generation < effective.generation
+                )
+                && matches!(
+                    crate::node::channel::session_projection::private_index::author_generation_empty(
+                        &snapshot,
+                        sek,
+                        &self.room,
+                        &control.author,
+                        self.epoch,
+                        mark.generation,
+                    )?,
+                    crate::node::channel::session_projection::private_index::AuthorIndex::Ready(true)
+                )
+        );
+        drop(snapshot);
+        let mut batch = store.batch()?;
+        batch.ruled();
+        check(&batch)?;
+        governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
+        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+            crate::node::trust::TRUST_META_KEY,
+        )? != authority
+        {
+            return Err(Error::StreamRefused(TRUST_CHANGED));
+        }
+        if let Some(policy) = &policy {
+            let current = private_controls::read_in(
+                &batch,
+                sek,
+                &self.room,
+                Slot::Current {
+                    author: control.author,
+                    recipient: self.me,
+                },
+            )?;
+            if current
+                .as_ref()
+                .is_none_or(|current| current.control.hash() != policy.control.hash())
+            {
+                return Err(Error::StreamRefused("private Session policy changed"));
+            }
+        }
+        if matches!(&control.body, Body::Delivery { recipient, .. } if *recipient == self.me)
+            && private_controls::is_rejected_in(&batch, sek, &self.room, &control)?
+        {
+            return Ok(());
+        }
+        if skip_empty_foreign_delivery {
+            return Ok(());
+        }
+        let changed = if matches!(slot, Slot::Current { .. }) {
+            let membership = super::super::private_policy::CurrentMembership::captured(
+                control.author,
+                control.author_membership,
+                self.removal_generation,
+            );
+            private_controls::queue_current_for_membership(
+                &mut batch,
+                sek,
+                &self.room,
+                slot,
+                &control,
+                &membership,
+            )?
+        } else {
+            // A live author may reseal the same delivery intent after an exact
+            // unopenable report. Relays retain that new signed original too;
+            // State/Denial conflicts and every current-grant check stay strict.
+            private_controls::queue(&mut batch, sek, &self.room, slot, &control, true)?
+        };
+        if changed {
+            self.receive_persisting = true;
+            batch.commit()?;
+            self.receive_persisting = false;
+            self.controls_ready = true;
+            // Permission publication, not a content receipt or a received-body count.
+            self.records += 1;
+        }
+        Ok(())
+    }
+
     fn current_drive(&self, store: &Store, sek: &Sek, author: &Digest32) -> Result<bool> {
         if self.removed.contains(author) || self.removed.contains(&self.me) {
             return Ok(false);
@@ -1617,10 +1695,25 @@ impl PendingUpgrade {
         if !self.authors.contains_key(author) || self.me_left {
             return Ok(false);
         }
+        let snapshot = store.snapshot()?;
+        if let Some(policy) = super::super::session_projection::private_controls::read(
+            &snapshot,
+            sek,
+            &self.room,
+            super::super::session_projection::private_controls::Slot::Current {
+                author: *author,
+                recipient: self.me,
+            },
+        )? {
+            return Ok(policy.control.current_holder(&self.me, |peer| {
+                (!self.removed.contains(peer))
+                    .then(|| self.memberships.get(peer).copied())
+                    .flatten()
+            }));
+        }
         if self.controls_pending {
             return Err(Error::StreamRefused(CONTROL_REFRESHING));
         }
-        let snapshot = store.snapshot()?;
         let transaction = Transaction::Snapshot(&snapshot);
         let fact = private_index::control(&snapshot, sek, &self.room, author)?;
         if fact.through < self.heads.get(author).copied().unwrap_or(0) {
@@ -1764,6 +1857,45 @@ impl PendingUpgrade {
         record: &Record,
         recipient: &Digest32,
     ) -> Result<bool> {
+        let policy = super::super::session_projection::private_controls::read(
+            &store.snapshot()?,
+            sek,
+            &self.room,
+            super::super::session_projection::private_controls::Slot::Current {
+                author: record.message.header.author_id,
+                recipient: self.me,
+            },
+        )?;
+        self.permitted_to_using(
+            store,
+            sek,
+            record,
+            recipient,
+            policy.as_ref().map(|saved| &saved.control),
+        )
+    }
+
+    /// The scoped server already selected this exact primary policy and captures its stamp
+    /// for physical emission. Reuse it; public exclusions and the old verifier still run.
+    pub(super) fn permitted_to_with_policy(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        record: &Record,
+        recipient: &Digest32,
+        policy: &super::super::private_policy::VerifiedControl,
+    ) -> Result<bool> {
+        self.permitted_to_using(store, sek, record, recipient, Some(policy))
+    }
+
+    fn permitted_to_using(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        record: &Record,
+        recipient: &Digest32,
+        policy: Option<&super::super::private_policy::VerifiedControl>,
+    ) -> Result<bool> {
         if !self.settled || !self.authors.contains_key(recipient) {
             return Ok(false);
         }
@@ -1789,8 +1921,36 @@ impl PendingUpgrade {
         let restored = !view.validated_member_removals(recipient)?.is_empty();
         drop(view);
         drop(snapshot);
-        if header.author_id == *recipient {
+        if policy.is_none() && header.author_id == *recipient && header.author_id == self.me {
             return Ok(true);
+        }
+        if let Some(policy) = policy {
+            use super::super::private_policy::{Permission, Position};
+            match super::super::private_policy::exchange::record_permission(
+                policy.permits(
+                    &self.me,
+                    recipient,
+                    &header.author_id,
+                    header.epoch,
+                    Position {
+                        generation: header.chain_id,
+                        iteration: header.iteration,
+                    },
+                    |peer| {
+                        (!self.removed.contains(peer))
+                            .then(|| self.memberships.get(peer).copied())
+                            .flatten()
+                    },
+                ),
+                record,
+            ) {
+                Permission::Refused => return Ok(false),
+                Permission::Permitted => return Ok(true),
+                Permission::LegacyVerifierRequired => {}
+            }
+        }
+        if policy.is_none() && record.uses_private_policy() {
+            return Ok(false);
         }
         let read = self.index.read(store, sek, &self.room)?;
         let normal_ready = control_ready(
@@ -1844,15 +2004,7 @@ impl PendingUpgrade {
             exact
         } else {
             floor_index::authorized_floor_progress(
-                store,
-                sek,
-                &self.room,
-                self.root,
-                self.now,
-                &key,
-                membership,
-                restored,
-                !self.read_only,
+                store, sek, &self.room, self.root, self.now, &key, membership, restored, true,
             )?
             .decided()?
         };
@@ -1862,27 +2014,15 @@ impl PendingUpgrade {
         if old != membership || header.iteration < iteration {
             return Ok(false);
         }
-        // Derived continuity may itself acquire the writer: exclusively a native-worker leaf.
-        // A read-only step only looks (`continuity_prepared`).
-        let range = if self.read_only {
-            floor_index::continuity_prepared(
-                store,
-                sek,
-                &self.room,
-                &header.author_id,
-                recipient,
-                membership,
-            )?
-        } else {
-            floor_index::continuity_progress(
-                store,
-                sek,
-                &self.room,
-                &header.author_id,
-                recipient,
-                membership,
-            )?
-        }
+        // Derived continuity acquires the writer only in this native-worker leaf.
+        let range = floor_index::continuity_progress(
+            store,
+            sek,
+            &self.room,
+            &header.author_id,
+            recipient,
+            membership,
+        )?
         .decided()?;
         Ok(range.is_some_and(|(lower, upper)| {
             lower <= (header.epoch, header.chain_id) && (header.epoch, header.chain_id) <= upper
@@ -2063,13 +2203,6 @@ impl PendingUpgrade {
         self.receive_persisting = false;
         let record = Record::read(wire)?;
         let hash = record.hash();
-        self.receive_persisting = true;
-        let id = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?;
-        let known = id.map(|id| self.at(store, sek, id)).transpose()?.flatten();
-        self.receive_persisting = false;
-        if known.as_ref().is_some_and(|saved| saved.row.is_some()) {
-            return Ok(hash);
-        }
         let author = record.message.header.author_id;
         let key = self
             .authors
@@ -2092,10 +2225,27 @@ impl PendingUpgrade {
         if !self.permitted(store, sek, &record)? {
             return Err(Error::StreamRefused("private Session has no drive grant"));
         }
+        self.receive_persisting = true;
+        let id = private_index::find(&store.snapshot()?, sek, &self.room, &hash)?;
+        let known = id.map(|id| self.at(store, sek, id)).transpose()?.flatten();
+        self.receive_persisting = false;
+        if known.as_ref().is_some_and(|saved| saved.row.is_some()) {
+            return Ok(hash);
+        }
         let slot = (author, record.message.header.chain_id);
         let receiver = self.drive.receivers.get(&slot).ok_or(Error::StreamRefused(
             "private Session drive key not received",
         ))?;
+        if !receiver.bound_to(
+            &record.message.header.channel_id,
+            record.message.header.epoch,
+            &author,
+            record.message.header.chain_id,
+        ) {
+            return Err(Error::StreamRefused(
+                "private Session receiver has a different key domain",
+            ));
+        }
         let iteration = record.message.header.iteration;
         let mut next_receiver = ReceiverChain::from_state(&receiver.to_state())?;
         let (plaintext, opener) = if receiver.can_open_iteration(iteration) {
@@ -2326,7 +2476,9 @@ impl ChannelState {
         store: &Arc<Store>,
         owner: Arc<()>,
         author: Digest32,
-        view: &crate::node::sessionstream::current::View,
+        membership: u64,
+        head: crate::log::history::HeadTarget,
+        sources: &[crate::node::sessionstream::scoped::GenerationSources],
         authority: TrustNonce,
         unavailable: &[u64],
         now: crate::time::Ms,
@@ -2338,14 +2490,9 @@ impl ChannelState {
             false,
             Work::CurrentSources {
                 author,
-                membership: view.membership,
-                head: view
-                    .head
-                    .as_deref()
-                    .copied()
-                    .ok_or(Error::StreamRefused("current Session source head missing"))?,
-                sources: view
-                    .sources
+                membership,
+                head,
+                sources: sources
                     .iter()
                     .filter(|source| !unavailable.contains(&source.generation))
                     .cloned()
@@ -2356,14 +2503,13 @@ impl ChannelState {
         )
     }
 
-    /// Use authorize-only for every live page record before applying its first record;
-    /// use preview before each individual apply, with the previous real receiver install.
+    /// Authorize each record before applying it.
     pub(crate) fn prepare_pending_private_check(
         &mut self,
         store: &Arc<Store>,
         owner: Arc<()>,
         wire: Vec<u8>,
-        (preview, current_floor): (bool, Option<(u64, u64)>),
+        current_floor: Option<(u64, u64)>,
         now: crate::time::Ms,
     ) -> Result<Box<PendingUpgrade>> {
         self.require_governance_ready(store, now)?;
@@ -2380,7 +2526,6 @@ impl ChannelState {
             false,
             Work::Check {
                 wire,
-                preview,
                 current_floor,
             },
         )
@@ -2407,625 +2552,12 @@ impl ChannelState {
             },
         )
     }
-
-    pub(crate) fn prepare_pending_private_cursor(
-        &mut self,
-        store: &Arc<Store>,
-        owner: Arc<()>,
-        request: LivePullCursorRequest,
-        now: crate::time::Ms,
-    ) -> Result<Box<PendingUpgrade>> {
-        let (
-            peer,
-            cursor,
-            revision,
-            authority,
-            blocked,
-            gap,
-            unknown,
-            gap_stamp,
-            opening_basis,
-            skipped,
-            recent_gap,
-        ) = request;
-        self.require_governance_ready(store, now)?;
-        if self.poisoned.get()
-            || self.private_sessions.revision != revision
-            || !self.private_peer_current(store, &peer)?
-        {
-            return Err(Error::StreamRefused(
-                "private live request or authority changed",
-            ));
-        }
-        let mut cursors = self.private_sessions.cursors.clone();
-        cursors.insert(peer, cursor.clone());
-        let mut demands = self.private_sessions.demands.clone();
-        let new_demand = !blocked.is_empty() || gap || unknown.is_some();
-        let rediscover = !demands.contains_key(&peer)
-            && demands.values().any(|demand| {
-                !demand.marks.is_empty()
-                    || demand.range.is_some()
-                    || demand.projection.is_some()
-                    || demand.unidentified
-            });
-        let foreign_unknown = demands.values().any(|demand| {
-            demand.range.is_some() || demand.projection.is_some() || demand.unidentified
-        });
-        let incarnation_changed = demands
-            .get(&peer)
-            .is_some_and(|demand| demand.incarnation != cursor.incarnation);
-        if new_demand || incarnation_changed || rediscover {
-            let demand = demands.entry(peer).or_insert_with(|| PullDemand {
-                incarnation: cursor.incarnation,
-                marks: BTreeMap::new(),
-                range: None,
-                scan_after: None,
-                scan_through: None,
-                pending: Vec::new(),
-                completed_stamp: None,
-                active_stamp: None,
-                successor_stamp: None,
-                unidentified: rediscover && foreign_unknown,
-                rediscover,
-                projection: None,
-                pending_projection: false,
-                recent: None,
-            });
-            if demand.incarnation != cursor.incarnation {
-                demand.unidentified |= demand.range.is_some() || demand.projection.is_some();
-                demand.rediscover |= !demand.marks.is_empty();
-                demand.range = None;
-                demand.scan_after = None;
-                demand.scan_through = None;
-                demand.pending.clear();
-                demand.recent = None;
-                self.private_sessions.yield_old.remove(&peer);
-                demand.completed_stamp = None;
-                demand.active_stamp = None;
-                demand.successor_stamp = None;
-                demand.projection = None;
-                demand.pending_projection = false;
-                demand.incarnation = cursor.incarnation;
-            }
-            if let Some((lo, hi)) = unknown {
-                demand.extend_range(lo, hi, gap_stamp, true);
-            }
-            if gap {
-                let lo = self
-                    .private_recovery_after(&peer, cursor.incarnation)
-                    .saturating_add(1)
-                    .max(1);
-                if lo <= cursor.after {
-                    demand.extend_range(lo, cursor.after, gap_stamp, true);
-                }
-            }
-            if let Some((carried_lo, hi)) = recent_gap.filter(|_| gap) {
-                let previous = self.private_recovery_after(&peer, cursor.incarnation);
-                if previous > 0 {
-                    let lo = carried_lo.max(previous.saturating_add(1));
-                    if lo <= hi {
-                        demand.ready_recent(lo, hi);
-                    }
-                }
-            }
-            for (locator, header, projection_wait) in blocked {
-                let mark = PullMark {
-                    incarnation: cursor.incarnation,
-                    position: locator.id,
-                    author: header.author_id,
-                    chain: header.chain_id,
-                    evidence: header.evidence,
-                    projection_wait,
-                };
-                if demand.marks.contains_key(&locator.hash)
-                    || demand.marks.len() < PULL_MARKS_PER_DONOR
-                {
-                    demand.marks.insert(locator.hash, mark);
-                } else if projection_wait.is_some() {
-                    demand.extend_projection(locator.id, opening_basis);
-                } else {
-                    demand.extend_range(locator.id, locator.id, gap_stamp, false);
-                    if let Some(stamp) = gap_stamp {
-                        demand.wait_recent(locator.id, stamp);
-                    }
-                }
-            }
-        }
-        let view = self
-            .entries
-            .render_view(store, &self.sek, &self.channel_id)?;
-        let live = session_gap::LiveBoundary {
-            scope: session_gap::Scope {
-                instance: view.history_instance(),
-                donor: peer,
-                incarnation: cursor.incarnation,
-                grant: self.session_gap_grant_in(&view)?,
-                pull_grant: self.private_pull_binding(),
-            },
-            previous: self.private_sessions.cursors.get(&peer).cloned(),
-            after: cursor.after,
-            skipped,
-        };
-        let snapshot = view.snapshot();
-        let authority_generation = governance::View::pinned(
-            snapshot,
-            &self.sek,
-            &self.channel_id,
-            self.genesis.creator_pubkey().fingerprint(),
-            now.get(),
-        )?
-        .authority_generation();
-        let work = Work::PullCursor {
-            peer,
-            cursor,
-            cursors,
-            demands,
-            incarnation: self.private_sessions.incarnation,
-            binding: self.private_pull_binding(),
-            authority,
-            authority_generation: Some(authority_generation),
-            automatic: new_demand
-                || rediscover
-                || incarnation_changed
-                || self.private_refetch_evidence_changed(store)?,
-            notice: None,
-            live: Some(live),
-        };
-        self.prepare_private_component(store, owner, now, false, work)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare_pending_private_auto_cursor(
-        &mut self,
-        store: &Arc<Store>,
-        owner: Arc<()>,
-        peer: Digest32,
-        revision: u64,
-        authority: TrustNonce,
-        selected: &AutoSelection,
-        page: &Page,
-        missing: Vec<Locator>,
-        blocked: Vec<(Locator, CheckedRecord, Option<Digest32>)>,
-        resolved: Vec<Digest32>,
-        opening_basis: Digest32,
-        now: crate::time::Ms,
-    ) -> Result<Box<PendingUpgrade>> {
-        self.require_governance_ready(store, now)?;
-        if self.poisoned.get()
-            || self.private_sessions.revision != revision
-            || !self.private_peer_current(store, &peer)?
-            || selected.query != page.query
-            || selected.cursor.incarnation != page.cursor.incarnation
-        {
-            return Err(Error::StreamRefused("private refetch authority changed"));
-        }
-        let held = self
-            .private_sessions
-            .demands
-            .get(&peer)
-            .ok_or(Error::StreamRefused("private refetch demand missing"))?;
-        let current_stamp = self.private_refetch_stamp(store, held)?;
-        let attempted_evidence =
-            if let PrivateQuery::ArchiveRecords { positions, .. } = &selected.query {
-                positions
-                    .first()
-                    .zip(selected.attempted)
-                    .map(|(position, (evidence, projection))| (position.hash, evidence, projection))
-            } else {
-                None
-            };
-        let current_basis = if selected.projection {
-            self.private_opening_basis(store)?
-        } else {
-            None
-        };
-        let mut demands = self.private_sessions.demands.clone();
-        for hash in &resolved {
-            for demand in demands.values_mut() {
-                demand.marks.remove(hash);
-            }
-        }
-        if !resolved.is_empty()
-            && blocked.is_empty()
-            && demands.values().all(|demand| demand.marks.is_empty())
-        {
-            for demand in demands.values_mut() {
-                demand.rediscover = false;
-            }
-        }
-        let demand = demands
-            .get_mut(&peer)
-            .ok_or(Error::StreamRefused("private refetch demand missing"))?;
-        let recent_origin = selected.recent || demand.recent_pending();
-        if selected.projection {
-            let projection = demand
-                .projection
-                .as_mut()
-                .ok_or(Error::Profile("private projection range missing"))?;
-            if let Some(basis) = current_basis {
-                let active = projection.active_basis.unwrap_or(selected.stamp);
-                projection.successor_basis = (basis != active).then_some(basis);
-            }
-        } else if !recent_origin
-            && (demand.active_stamp.is_some()
-                || matches!(&selected.query, PrivateQuery::ArchiveInventory { .. }))
-        {
-            let active = demand.active_stamp.unwrap_or(selected.stamp);
-            demand.successor_stamp = (current_stamp != active).then_some(current_stamp);
-        }
-        let mut notice = None;
-        match &selected.query {
-            PrivateQuery::ArchiveInventory { lo, hi, .. } => {
-                if !demand.pending.is_empty() {
-                    return Err(Error::Profile(
-                        "private refetch inventory crossed pending records",
-                    ));
-                }
-                if selected.recent {
-                    let recent = demand.recent.get_or_insert_with(PullRecent::default);
-                    if let Some((first, last)) = recent.range {
-                        // Only the captured prefix is spent. A late lower arrival and every
-                        // higher suffix survive this already-in-flight bounded query.
-                        if first == *lo {
-                            recent.range = if *hi >= last {
-                                None
-                            } else {
-                                Some((hi.saturating_add(1), last))
-                            };
-                            // The awakened suffix is unattempted ready work. A blocker
-                            // from this prefix must not rewind it under the old wait stamp.
-                            recent.wait = None;
-                        }
-                    }
-                    recent.saved_projection = Some(demand.pending_projection);
-                    demand.pending_projection = false;
-                } else if selected.projection {
-                    demand.pending_projection = true;
-                    let projection = demand
-                        .projection
-                        .as_mut()
-                        .ok_or(Error::Profile("private projection range missing"))?;
-                    projection.active_basis.get_or_insert(selected.stamp);
-                    projection
-                        .scan_through
-                        .get_or_insert(projection.range.1.min(selected.cursor.after));
-                    projection.scan_after = Some(*hi);
-                    if current_basis == Some(selected.stamp)
-                        && projection.range.0 == *lo
-                        && page.cursor.after > *lo
-                    {
-                        let next = page.cursor.after.min(hi.saturating_add(1));
-                        projection.range.0 = next.min(projection.range.1.saturating_add(1));
-                        notice = Some(format!(
-                            "private Session donor {} reports no retained records below position {next}",
-                            crate::node::link::b32_encode(&peer),
-                        ));
-                    }
-                } else {
-                    demand.pending_projection = false;
-                    demand.active_stamp.get_or_insert(selected.stamp);
-                    let frontier = if demand.unidentified || demand.rediscover {
-                        selected.cursor.after
-                    } else {
-                        demand
-                            .range
-                            .map_or(*hi, |(_, end)| end.min(selected.cursor.after))
-                    };
-                    demand.scan_through.get_or_insert(frontier);
-                    demand.scan_after = Some(*hi);
-                    if current_stamp == selected.stamp {
-                        if let Some((first, last)) = demand.range {
-                            if first == *lo && page.cursor.after > first {
-                                let next = page.cursor.after.min(hi.saturating_add(1));
-                                notice = Some(format!(
-                                    "private Session donor {} reports no retained records below position {next}",
-                                    crate::node::link::b32_encode(&peer),
-                                ));
-                                demand.range = (next <= last).then_some((next, last));
-                            }
-                        }
-                    }
-                }
-                demand.pending = missing;
-            }
-            PrivateQuery::ArchiveRecords { positions, .. } => {
-                for position in positions {
-                    demand.pending.retain(|pending| {
-                        pending.id != position.id || pending.hash != position.hash
-                    });
-                }
-                if let Some((hash, evidence, projection)) = attempted_evidence {
-                    if let Some(mark) = demand.marks.get_mut(&hash) {
-                        mark.evidence = evidence;
-                        mark.projection_wait = projection;
-                    }
-                }
-                for (locator, header, projection_wait) in blocked {
-                    if let Some(mark) = demand.marks.get_mut(&locator.hash) {
-                        mark.evidence = header.evidence;
-                        mark.projection_wait = projection_wait;
-                    } else if demand.marks.len() < PULL_MARKS_PER_DONOR {
-                        demand.marks.insert(
-                            locator.hash,
-                            PullMark {
-                                incarnation: selected.cursor.incarnation,
-                                position: locator.id,
-                                author: header.author_id,
-                                chain: header.chain_id,
-                                evidence: header.evidence,
-                                projection_wait,
-                            },
-                        );
-                    } else if projection_wait.is_some() {
-                        demand.extend_projection(locator.id, opening_basis);
-                    } else {
-                        demand.extend_range(locator.id, locator.id, Some(current_stamp), false);
-                        demand.wait_recent(locator.id, current_stamp);
-                    }
-                }
-            }
-            PrivateQuery::LiveTail { .. } => {
-                return Err(Error::Profile("private refetch query changed"))
-            }
-            #[cfg(feature = "authority-candidate")]
-            PrivateQuery::Current { .. } => {
-                return Err(Error::Profile("private refetch query changed"))
-            }
-        }
-        if recent_origin {
-            demand.restore_recent_projection();
-        } else {
-            demand.finish_scan();
-        }
-        if !recent_origin
-            && demand
-                .projection
-                .as_ref()
-                .is_some_and(|projection| projection.range.0 > projection.range.1)
-        {
-            demand.projection = None;
-        }
-        let cursors = self.private_sessions.cursors.clone();
-        let cursor = cursors
-            .get(&peer)
-            .cloned()
-            .ok_or(Error::StreamRefused("private refetch boundary missing"))?;
-        let work = Work::PullCursor {
-            peer,
-            cursor,
-            cursors,
-            demands,
-            incarnation: self.private_sessions.incarnation,
-            binding: self.private_pull_binding(),
-            authority,
-            authority_generation: Some(selected.authority_generation),
-            automatic: true,
-            notice,
-            live: None,
-        };
-        self.prepare_private_component(store, owner, now, false, work)
-    }
-
-    pub(crate) fn private_auto_in_flight(&self, peer: &Digest32, revision: u64) -> bool {
-        self.private_sessions.revision == revision
-            && self.private_sessions.automatic.contains_key(peer)
-    }
-
-    pub(crate) fn prepare_pending_private_auto_failure(
-        &mut self,
-        store: &Arc<Store>,
-        owner: Arc<()>,
-        request: (Digest32, u64, TrustNonce),
-        error: Error,
-        now: crate::time::Ms,
-    ) -> Result<Box<PendingUpgrade>> {
-        let (peer, revision, authority) = request;
-        let selected = self
-            .private_sessions
-            .automatic
-            .remove(&peer)
-            .ok_or(Error::StreamRefused("private refetch selection missing"))?;
-        let PrivateQuery::ArchiveRecords { positions, .. } = &selected.query else {
-            return Err(error);
-        };
-        self.require_governance_ready(store, now)?;
-        if self.private_sessions.revision != revision || !self.private_peer_current(store, &peer)? {
-            return Err(Error::StreamRefused("private refetch authority changed"));
-        }
-        let updates = positions
-            .first()
-            .zip(selected.attempted)
-            .map(|(position, (evidence, projection))| (position.hash, evidence, projection));
-        let mut demands = self.private_sessions.demands.clone();
-        let demand = demands
-            .get_mut(&peer)
-            .ok_or(Error::Profile("private refetch demand missing"))?;
-        let recent_origin = demand.recent_pending();
-        for position in positions {
-            demand
-                .pending
-                .retain(|held| held.id != position.id || held.hash != position.hash);
-        }
-        if let Some((hash, evidence, projection)) = updates {
-            if let Some(mark) = demand.marks.get_mut(&hash) {
-                mark.evidence = evidence;
-                mark.projection_wait = projection;
-            }
-        }
-        if recent_origin {
-            demand.restore_recent_projection();
-        } else {
-            demand.finish_scan();
-        }
-        self.set_aside.push(format!(
-            "private Session donor could not provide retained activity: {error}"
-        ));
-        let cursors = self.private_sessions.cursors.clone();
-        let cursor = cursors
-            .get(&peer)
-            .cloned()
-            .ok_or(Error::StreamRefused("private refetch boundary missing"))?;
-        let work = Work::PullCursor {
-            peer,
-            cursor,
-            cursors,
-            demands,
-            incarnation: self.private_sessions.incarnation,
-            binding: self.private_pull_binding(),
-            authority,
-            authority_generation: Some(selected.authority_generation),
-            automatic: true,
-            notice: None,
-            live: None,
-        };
-        self.prepare_private_component(store, owner, now, false, work)
-    }
 }
 
-impl PendingUpgrade {
-    fn preview(&self, store: &Store, sek: &Sek, record: &Record) -> Result<Option<SessionRow>> {
-        if let Some(id) = private_index::find(&store.snapshot()?, sek, &self.room, &record.hash())?
-        {
-            if let Some(saved) = self.at(store, sek, id)? {
-                if saved.row.is_some() {
-                    return Ok(saved.row);
-                }
-            }
-        }
-        let author = record.message.header.author_id;
-        governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
-        let snapshot = store.snapshot()?;
-        let view = governance::View::pinned(&snapshot, sek, &self.room, self.root, self.now)?;
-        if view.is_member_removed(&author)? || view.is_member_removed(&self.me)? {
-            return Err(Error::StreamRefused("private Session member was removed"));
-        }
-        let restored = !view.validated_member_removals(&author)?.is_empty()
-            || !view.validated_member_removals(&self.me)?.is_empty();
-        drop(view);
-        drop(snapshot);
-        if author == self.me {
-            return Ok(None);
-        }
-        let receiver = self
-            .drive
-            .receivers
-            .get(&(author, record.message.header.chain_id))
-            .ok_or(Error::StreamRefused(
-                "private Session drive key not received",
-            ))?;
-        let iteration = record.message.header.iteration;
-        let plain = if receiver.can_open_iteration(iteration) {
-            let mut next = ReceiverChain::from_state(&receiver.to_state())?;
-            Zeroizing::new(next.decrypt_private(&record.message)?.0)
-        } else {
-            let Some(gap) = iteration.checked_sub(receiver.history_release_binding().0) else {
-                return Ok(None);
-            };
-            if !restored
-                || gap > crate::pairwise::MAX_SKIP
-                || !self.permitted(store, sek, record)?
-            {
-                return Ok(None);
-            }
-            Zeroizing::new(receiver.decrypt_private_retained(&record.message)?.0)
-        };
-        let Decoded::Session(content) = crate::node::content::decode(&plain)? else {
-            return Err(Error::MalformedBundle("private Session content kind"));
-        };
-        Ok(Some(SessionRow {
-            entry_hash: record.hash(),
-            author,
-            created_millis: content.created_millis,
-            session_id: content.session_id,
-            body: content.body,
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)] // One cursor checkpoint and its original publication check.
-    fn save_cursor(
-        &mut self,
-        store: &Store,
-        sek: &Sek,
-        cursors: &BTreeMap<Digest32, Cursor>,
-        demands: &BTreeMap<Digest32, PullDemand>,
-        source: (Option<Digest32>, Digest32),
-        authorization: (Option<TrustNonce>, Option<u64>),
-        live: Option<&session_gap::LiveBoundary>,
-        check: &impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let (incarnation, binding) = source;
-        let (authority, authority_generation) = authorization;
-        if cursors.len() > AUTHORS_HARD_LIMIT {
-            return Err(Error::MalformedAtRest("private pull peer bound"));
-        }
-        let mut e = Encoder::new();
-        e.array(5)
-            .uint(1)
-            .bytes(incarnation.as_ref().map_or(&[][..], |v| &v[..]))
-            .bytes(&binding)
-            .array(cursors.len());
-        for (peer, cursor) in cursors {
-            e.array(3)
-                .bytes(peer)
-                .bytes(&cursor.incarnation)
-                .uint(cursor.after);
-        }
-        encode_pull_demands(&mut e, demands)?;
-        let segment = seal_segment(
-            sek,
-            SegmentKind::KeyMaterial,
-            SEG_PRIVATE_PULLS,
-            &e.finish(),
-        )?;
-        let mut batch = store.batch()?;
-        batch.derived();
-        check(&batch)?;
-        governance::check_removal_generation_in(&batch, sek, &self.room, self.removal_generation)?;
-        if let Some(expected) = authority_generation {
-            governance::check_authority_generation_in(
-                &batch, sek, &self.room, self.root, self.now, expected,
-            )?;
-        }
-        if let Some(expected) = authority {
-            if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                crate::node::trust::TRUST_META_KEY,
-            )? != expected
-            {
-                return Err(Error::StreamRefused(TRUST_CHANGED));
-            }
-        }
-        batch.put_segment(
-            &self.room,
-            SegmentKind::KeyMaterial,
-            SEG_PRIVATE_PULLS,
-            &segment,
-        )?;
-        if let Some(live) = live {
-            if self
-                .index
-                .view(Transaction::Batch(&batch), sek, &self.room)?
-                .sparse_history_instance()
-                != live.scope.instance
-            {
-                return Err(Error::StreamRefused(
-                    "the Session gap room instance changed",
-                ));
-            }
-            session_gap::observe_in(&mut batch, sek, &self.room, live)?;
-        }
-        self.receive_persisting = true;
-        batch.commit()?;
-        self.receive_persisting = false;
-        Ok(())
-    }
-}
-
-mod page;
-pub(crate) use page::{LivePageResult, PageFlow, PagePreparation, PageResult};
 mod expiry;
 mod serve;
 pub(in crate::node::channel) use expiry::sweep_private;
-pub(crate) use serve::{Discovered, MediaAdmission, QUANTUM_BYTES};
+pub(crate) use serve::MediaAdmission;
 
 impl ChannelState {
     /// Exact backfill cadence: one bounded migration turn, not the
@@ -3118,38 +2650,37 @@ pub(super) fn control_ready(
 }
 
 impl ChannelState {
-    pub(super) fn prepare_pending_gap_checkpoint(
+    #[allow(clippy::too_many_arguments)] // Keep the original selector, generation and selected author explicit.
+    pub(crate) fn prepare_pending_author_gap_recovery(
         &mut self,
         store: &Arc<Store>,
         owner: Arc<()>,
-        bounds: crate::node::history_demand::Bounds,
-        plan: crate::node::history_demand::PrivatePlan,
-        authority: TrustNonce,
+        selector: [u8; 16],
+        expected_generation: u64,
+        author: Digest32,
+        finish: Option<String>,
         now: crate::time::Ms,
     ) -> Result<Box<PendingUpgrade>> {
         self.require_governance_ready(store, now)?;
-        self.private_history_ask(store, bounds, &plan)?;
-        let snapshot = store.snapshot()?;
-        let authority_generation = governance::View::pinned(
-            &snapshot,
-            &self.sek,
-            &self.channel_id,
-            self.genesis.creator_pubkey().fingerprint(),
-            now.get(),
-        )?
-        .authority_generation();
+        if self.poisoned.get() {
+            return Err(self.save_failure());
+        }
         let instance = self.history_instance(store)?;
+        let authority = store.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+            crate::node::trust::TRUST_META_KEY,
+        )?;
         self.prepare_private_component(
             store,
             owner,
             now,
             false,
-            Work::GapCheckpoint {
-                bounds,
-                plan,
-                authority,
-                authority_generation,
+            Work::AuthorGap {
+                selector,
+                expected_generation,
+                author,
+                finish,
                 instance,
+                authority,
             },
         )
     }

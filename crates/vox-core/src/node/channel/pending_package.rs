@@ -1,8 +1,208 @@
 //! Selected key delivery, receiver installation and cursor acknowledgement. No live room
 //! state or retained history crosses native writer admission.
+use super::private_policy::{Body as PrivateBody, Permission, Position, VerifiedControl};
+use super::session_projection::private_controls::{self, Slot as PrivateSlot};
 use super::*;
 use crate::atrest::sek::WeakSek;
 use crate::node::prekeys::OneTimeReservation;
+
+type PrivateTrustNonce = Option<[u8; crate::atrest::sek::NONCE_LEN]>;
+
+struct PrivateSource {
+    control: VerifiedControl,
+    carrier: Digest32,
+    authority: PrivateTrustNonce,
+    policy: Digest32,
+    memberships: BTreeMap<Digest32, u64>,
+    permission: Permission,
+    retained_receivers: BTreeSet<(Digest32, u64)>,
+}
+
+impl PrivateSource {
+    fn check(
+        &self,
+        batch: &crate::node::store::Batch<'_>,
+        sek: &Sek,
+        room: &Digest32,
+        recipient: &Digest32,
+    ) -> Result<()> {
+        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+            crate::node::trust::TRUST_META_KEY,
+        )? != self.authority
+        {
+            return Err(Error::StreamRefused("private trust incarnation changed"));
+        }
+        let state = private_controls::read_in(
+            batch,
+            sek,
+            room,
+            PrivateSlot::Current {
+                author: self.control.author,
+                recipient: *recipient,
+            },
+        )?
+        .ok_or(Error::StreamRefused("private Session policy unavailable"))?;
+        if state.control.hash() != self.policy
+            || !state.control.accepts_delivery(&self.control, recipient)
+            || !state
+                .control
+                .current_holder(&self.carrier, |peer| self.memberships.get(peer).copied())
+            || !state
+                .control
+                .current_holder(recipient, |peer| self.memberships.get(peer).copied())
+        {
+            return Err(Error::StreamRefused(
+                "private Session delivery authority changed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_receipt(
+        &self,
+        batch: &crate::node::store::Batch<'_>,
+        sek: &Sek,
+        room: &Digest32,
+        receipt: &private_controls::HeldReceipt,
+    ) -> Result<()> {
+        let state = private_controls::read_in(
+            batch,
+            sek,
+            room,
+            PrivateSlot::Current {
+                author: receipt.author(),
+                recipient: receipt.recipient(),
+            },
+        )?
+        .ok_or(Error::StreamRefused("private Session policy unavailable"))?;
+        if !receipt.covers_delivery(&self.control)
+            || !receipt.permitted_by(&state.control, &self.carrier, |peer| {
+                self.memberships.get(peer).copied()
+            })
+            || private_controls::read_held_in(
+                batch,
+                sek,
+                room,
+                &receipt.author(),
+                &receipt.recipient(),
+                receipt.mark().generation,
+            )? != Some(*receipt)
+        {
+            return Err(Error::StreamRefused("private Session held receipt changed"));
+        }
+        if state.control.permits(
+            &self.carrier,
+            &receipt.recipient(),
+            &receipt.author(),
+            receipt.epoch(),
+            receipt.mark(),
+            |peer| self.memberships.get(peer).copied(),
+        ) != Permission::Permitted
+        {
+            return Err(Error::StreamRefused(
+                "private Session held receipt outside current grant",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Existing public-catalog ingress only; never an additional private opening trigger.
+struct LegacyPrivateGate {
+    author: Digest32,
+    epoch: u64,
+    mark: Position,
+    published: bool,
+    memberships: BTreeMap<Digest32, u64>,
+}
+
+impl LegacyPrivateGate {
+    fn permits(&self, state: Option<&VerifiedControl>, recipient: &Digest32) -> Result<bool> {
+        let Some(state) = state else { return Ok(false) };
+        if !self.published
+            || state.permits(
+                recipient,
+                recipient,
+                &self.author,
+                self.epoch,
+                self.mark,
+                |peer| self.memberships.get(peer).copied(),
+            ) == Permission::Refused
+        {
+            return Err(Error::StreamRefused(
+                "public Session package is outside the current private grant",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn check(
+        &self,
+        batch: &crate::node::store::Batch<'_>,
+        sek: &Sek,
+        room: &Digest32,
+        recipient: &Digest32,
+    ) -> Result<bool> {
+        let state = private_controls::read_in(
+            batch,
+            sek,
+            room,
+            PrivateSlot::Current {
+                author: self.author,
+                recipient: *recipient,
+            },
+        )?;
+        self.permits(state.as_ref().map(|saved| &saved.control), recipient)
+    }
+}
+
+fn check_legacy_release(
+    store: &Store,
+    sek: &Sek,
+    pending: &Capsule,
+    author: Digest32,
+    epoch: u64,
+    mark: Position,
+) -> Result<()> {
+    let snapshot = store.snapshot()?;
+    let view = governance::View::pinned(&snapshot, sek, &pending.room, pending.root, pending.now)?;
+    let restored = !view.validated_member_removals(&author)?.is_empty()
+        || !view.validated_member_removals(&pending.me)?.is_empty();
+    drop(view);
+    drop(snapshot);
+    let key = (author, pending.me, epoch, mark.generation);
+    let floor = session_projection::floor_index::authorized_floor_progress(
+        store,
+        sek,
+        &pending.room,
+        pending.root,
+        pending.now,
+        &key,
+        pending.membership,
+        restored,
+        true,
+    )?
+    .decided()?;
+    let range = session_projection::floor_index::continuity_progress(
+        store,
+        sek,
+        &pending.room,
+        &author,
+        &pending.me,
+        pending.membership,
+    )?
+    .decided()?;
+    if !floor.is_some_and(|(membership, iteration, _)| {
+        membership == pending.membership && mark.iteration >= iteration
+    }) || !range
+        .is_some_and(|(lo, hi)| lo <= (epoch, mark.generation) && (epoch, mark.generation) <= hi)
+    {
+        return Err(Error::StreamRefused(
+            "private Session legacy release unavailable",
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) use super::key_package_queue::{Pending as PendingPackage, Progress};
 pub(crate) type SessionSlot = Arc<std::sync::Mutex<Option<crate::pairwise::session::Session>>>;
@@ -50,6 +250,19 @@ pub(crate) struct OutboundFrame {
 }
 
 pub(crate) enum Work {
+    PrivateOpen {
+        control: VerifiedControl,
+        carrier: Digest32,
+        authority: PrivateTrustNonce,
+        ring: Arc<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
+        trusted: BTreeSet<Digest32>,
+    },
+    PrivateInstall {
+        control: VerifiedControl,
+        carrier: Digest32,
+        authority: PrivateTrustNonce,
+        skdm: Box<Skdm>,
+    },
     #[cfg(feature = "authority-candidate")]
     OpenCurrent {
         body: crate::node::history_stream::pull::CurrentBody,
@@ -120,6 +333,7 @@ pub(crate) enum Work {
 
 /// Runtime authority, never an ordinary log locator invented for a current-only body.
 enum Origin {
+    Private(Box<PrivateSource>),
     Direct,
     Published {
         author: Digest32,
@@ -133,7 +347,7 @@ impl Origin {
     fn published(&self) -> Option<(Digest32, u64)> {
         match self {
             Self::Published { author, log_id } => Some((*author, *log_id)),
-            Self::Direct => None,
+            Self::Direct | Self::Private(_) => None,
             #[cfg(feature = "authority-candidate")]
             Self::Current(_) => None,
         }
@@ -150,6 +364,10 @@ impl Origin {
 }
 
 impl Work {
+    pub(crate) fn is_private(&self) -> bool {
+        matches!(self, Self::PrivateOpen { .. } | Self::PrivateInstall { .. })
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         #[cfg(feature = "authority-candidate")]
         {
@@ -191,6 +409,18 @@ impl Attempt {
     }
 }
 pub(crate) enum Saved {
+    OpenedPrivate {
+        control: VerifiedControl,
+        carrier: Digest32,
+        authority: PrivateTrustNonce,
+        skdm: Box<Skdm>,
+    },
+    /// The original and its native durable receiver passed the current grant checks.
+    PrivateHeld,
+    PrivateUnopenable {
+        generation: u64,
+        original: Digest32,
+    },
     /// Existing native receiver capability under this exact live grant, not an
     /// acknowledgement or a claim that its original signed SKDM wire is retained.
     #[cfg(feature = "authority-candidate")]
@@ -250,6 +480,12 @@ pub(crate) enum Saved {
 }
 
 enum Native {
+    PrivateOpen {
+        source: Box<PrivateSource>,
+        available: Option<private_controls::HeldReceipt>,
+        context: crate::join::session::JoinContext,
+        ring: Arc<tokio::sync::Mutex<crate::node::prekeys::PrekeyRing>>,
+    },
     #[cfg(feature = "authority-candidate")]
     OpenCurrent {
         selected: Option<(
@@ -332,6 +568,7 @@ struct Receiver {
     count: usize,
     normal: Result<receiver_overlay::Stamp>,
     drive_stamp: receiver_overlay::Stamp,
+    legacy_private: Option<LegacyPrivateGate>,
     #[cfg(feature = "authority-candidate")]
     current: Option<Box<super::current::Grant>>,
     #[cfg(feature = "authority-candidate")]
@@ -530,7 +767,8 @@ impl ChannelState {
         if self.poisoned.get() && !matches!(&work, Work::ResetDelivery { .. }) {
             return Err(self.save_failure());
         }
-        let installs = work.is_current()
+        let installs = work.is_private()
+            || work.is_current()
             || matches!(
                 &work,
                 Work::Open { .. }
@@ -583,6 +821,65 @@ impl ChannelState {
             None
         };
         let native = match work {
+            Work::PrivateOpen {
+                control,
+                carrier,
+                authority,
+                ring,
+                trusted,
+            } => {
+                if !trusted.contains(&control.author) {
+                    return Err(Error::StreamRefused(
+                        "private Session author is not trusted",
+                    ));
+                }
+                let source = self.private_package_source(store, control, carrier, authority)?;
+                // Authority coverage precedes both retained-original and receiver shortcuts.
+                let PrivateBody::Delivery { mark, .. } = &source.control.body else {
+                    return Err(Error::StreamRefused(
+                        "private Session control is not a Delivery",
+                    ));
+                };
+                let available = private_controls::read_held(
+                    &store.snapshot()?,
+                    &self.sek,
+                    &self.channel_id,
+                    &source.control.author,
+                    &self.me(),
+                    mark.generation,
+                )?
+                .filter(|receipt| {
+                    receipt.covers_delivery(&source.control)
+                        && self
+                            .drive
+                            .receivers
+                            .get(&(receipt.author(), receipt.mark().generation))
+                            .is_some_and(|receiver| {
+                                receiver.bound_to(
+                                    &crate::node::drive::policy_drive_channel(&self.channel_id),
+                                    self.epoch,
+                                    &receipt.author(),
+                                    receipt.mark().generation,
+                                ) && receiver.history_iteration() <= mark.iteration
+                                    && receiver.history_iteration() <= receipt.mark().iteration
+                            })
+                });
+                Native::PrivateOpen {
+                    source: Box::new(source),
+                    available,
+                    context: self.join_context()?,
+                    ring,
+                }
+            }
+            Work::PrivateInstall {
+                control,
+                carrier,
+                authority,
+                skdm,
+            } => {
+                let source = self.private_package_source(store, control, carrier, authority)?;
+                self.package_install(store, Origin::Private(Box::new(source)), Some(skdm), None)?
+            }
             #[cfg(feature = "authority-candidate")]
             Work::OpenCurrent {
                 body,
@@ -915,6 +1212,109 @@ impl ChannelState {
                 .is_some_and(|gap| gap <= crate::pairwise::MAX_SKIP)
     }
 
+    fn private_package_source(
+        &self,
+        store: &Store,
+        control: VerifiedControl,
+        carrier: Digest32,
+        authority: PrivateTrustNonce,
+    ) -> Result<PrivateSource> {
+        if self.own_history_behind() {
+            return Err(Error::Profile(governance::REFRESHING));
+        }
+        if control.room != self.channel_id || control.epoch != self.epoch {
+            return Err(Error::StreamRefused(
+                "private Session membership unavailable",
+            ));
+        }
+        let PrivateBody::Delivery {
+            recipient,
+            mark,
+            package,
+            ..
+        } = &control.body
+        else {
+            return Err(Error::StreamRefused(
+                "private Session control is not a Delivery",
+            ));
+        };
+        if *recipient != self.me() || package.recipient != self.me() {
+            return Err(Error::StreamRefused(
+                "private Session delivery is for another recipient",
+            ));
+        }
+        let mut memberships = BTreeMap::new();
+        for peer in [control.author, carrier, self.me()] {
+            if !self.authors.contains_key(&peer) || self.is_member_removed(store, &peer)? {
+                return Err(Error::StreamRefused("private Session member unavailable"));
+            }
+            memberships.insert(peer, self.admission(&peer).0);
+        }
+        let state = private_controls::read(
+            &store.snapshot()?,
+            &self.sek,
+            &self.channel_id,
+            PrivateSlot::Current {
+                author: control.author,
+                recipient: self.me(),
+            },
+        )?
+        .ok_or(Error::StreamRefused("private Session policy unavailable"))?;
+        let permission = state.control.permits(
+            &carrier,
+            &self.me(),
+            &control.author,
+            control.epoch,
+            *mark,
+            |peer| memberships.get(peer).copied(),
+        );
+        if permission != Permission::Permitted
+            || !state.control.accepts_delivery(&control, &self.me())
+        {
+            return Err(Error::StreamRefused(
+                "private Session delivery is outside current grant",
+            ));
+        }
+        if self
+            .drive
+            .receivers
+            .get(&(control.author, mark.generation))
+            .is_some_and(|receiver| {
+                !receiver.bound_to(
+                    &crate::node::drive::policy_drive_channel(&self.channel_id),
+                    control.epoch,
+                    &control.author,
+                    mark.generation,
+                )
+            })
+        {
+            return Err(Error::StreamRefused(
+                "private Session receiver slot has a different key domain",
+            ));
+        }
+        let mut retained_receivers: BTreeSet<_> = self.drive.receivers.keys().copied().collect();
+        retained_receivers.insert((control.author, mark.generation));
+        let source = PrivateSource {
+            control,
+            carrier,
+            authority,
+            policy: state.control.hash(),
+            memberships,
+            permission,
+            retained_receivers,
+        };
+        if store
+            .snapshot()?
+            .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                crate::node::trust::TRUST_META_KEY,
+            )?
+            != authority
+        {
+            return Err(Error::StreamRefused("private trust incarnation changed"));
+        }
+        Ok(source)
+    }
+
     fn package_install(
         &self,
         store: &Store,
@@ -950,9 +1350,11 @@ impl ChannelState {
         #[cfg(not(feature = "authority-candidate"))]
         let recovery_excluded = false;
         let author = skdm.as_ref().map(|skdm| skdm.body.author_id);
-        let drive = skdm
-            .as_ref()
-            .is_some_and(|skdm| skdm.body.channel_id == drive_channel(&self.channel_id));
+        let drive = skdm.as_ref().is_some_and(|skdm| {
+            skdm.body.channel_id == drive_channel(&self.channel_id)
+                || skdm.body.channel_id
+                    == crate::node::drive::policy_drive_channel(&self.channel_id)
+        });
         // R1: a room key this node deleted stays deleted, and is not fresh; Drive keys are
         // another namespace.
         let tombstoned = !drive
@@ -1202,7 +1604,67 @@ impl ChannelState {
                     ));
                 }
             }
-            self.require_legacy_current(store)?;
+            let legacy_private = if skdm.body.channel_id == drive_channel(&self.channel_id)
+                && !matches!(&origin, Origin::Private(_))
+            {
+                let author = skdm.body.author_id;
+                let mut memberships = BTreeMap::new();
+                for peer in [author, self.me()] {
+                    if self.authors.contains_key(&peer) && !self.is_member_removed(store, &peer)? {
+                        memberships.insert(peer, self.admission(&peer).0);
+                    }
+                }
+                let gate = LegacyPrivateGate {
+                    author,
+                    epoch: skdm.body.epoch,
+                    mark: Position {
+                        generation: skdm.body.chain_id,
+                        iteration: skdm.body.iteration,
+                    },
+                    published: origin.published().is_some(),
+                    memberships,
+                };
+                let state = private_controls::read(
+                    &store.snapshot()?,
+                    &self.sek,
+                    &self.channel_id,
+                    PrivateSlot::Current {
+                        author,
+                        recipient: self.me(),
+                    },
+                )?;
+                gate.permits(state.as_ref().map(|saved| &saved.control), &self.me())?;
+                Some(gate)
+            } else {
+                None
+            };
+            if let Origin::Private(source) = &origin {
+                let PrivateBody::Delivery { mark, .. } = &source.control.body else {
+                    return Err(Error::StreamRefused(
+                        "private Session control is not a Delivery",
+                    ));
+                };
+                if skdm.body.channel_id
+                    != crate::node::drive::policy_drive_channel(&self.channel_id)
+                    || skdm.body.author_id != source.control.author
+                    || skdm.body.epoch != source.control.epoch
+                    || skdm.body.chain_id != mark.generation
+                    || skdm.body.iteration != mark.iteration
+                {
+                    return Err(Error::StreamRefused(
+                        "private Session SKDM differs from original Delivery",
+                    ));
+                }
+            } else {
+                if skdm.body.channel_id
+                    == crate::node::drive::policy_drive_channel(&self.channel_id)
+                {
+                    return Err(Error::StreamRefused(
+                        "private Session key requires original Delivery",
+                    ));
+                }
+                self.require_legacy_current(store)?;
+            }
             let key = self
                 .authors
                 .get(&skdm.body.author_id)
@@ -1227,6 +1689,7 @@ impl ChannelState {
                     self.receiver_persistence.next_normal()
                 },
                 drive_stamp: self.receiver_persistence.drive(),
+                legacy_private,
                 #[cfg(feature = "authority-candidate")]
                 current,
                 #[cfg(feature = "authority-candidate")]
@@ -1385,7 +1848,26 @@ impl Prepared {
         signer: &dyn RootSigner,
         now: crate::time::Ms,
     ) -> Completed {
+        self.run_guarded(store, signer, now, |_| {
+            Err(Error::StreamRefused(
+                "private key work requires native publication authority",
+            ))
+        })
+    }
+
+    /// The retained native publication owner supplies its live secret/authority check.
+    /// Private ingress never uses the unguarded public-package entry point.
+    pub(crate) fn run_guarded(
+        self,
+        store: &Store,
+        signer: &dyn RootSigner,
+        now: crate::time::Ms,
+        check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+    ) -> Completed {
         let Self { pending, native } = self;
+        let private = matches!(&native, Native::PrivateOpen { .. })
+            || matches!(&native, Native::Install { receipt, .. }
+                if matches!(&receipt.origin, Origin::Private(_)));
         let mut delta = Delta::None;
         let mut committed = false;
         let mut poison = false;
@@ -1397,6 +1879,130 @@ impl Prepared {
                 #[cfg(feature = "authority-candidate")]
                 let room = pending.room;
                 match native {
+                    Native::PrivateOpen {
+                        source,
+                        available,
+                        context,
+                        ring,
+                    } => {
+                        let check_private = |batch: &crate::node::store::Batch<'_>| -> Result<()> {
+                            check(batch)?;
+                            if let Some(generation) = pending.removal_generation {
+                                governance::check_removal_generation_in(
+                                    batch,
+                                    sek,
+                                    &pending.room,
+                                    generation,
+                                )?;
+                            }
+                            source.check(batch, sek, &pending.room, &pending.me)
+                        };
+                        {
+                            let batch = store.batch()?;
+                            check_private(&batch)?;
+                        }
+                        if let Some(available) = available {
+                            let batch = store.batch()?;
+                            check_private(&batch)?;
+                            source.check_receipt(&batch, sek, &pending.room, &available)?;
+                            drop(batch);
+                            let mut batch = store.batch()?;
+                            batch.ruled();
+                            check_private(&batch)?;
+                            source.check_receipt(&batch, sek, &pending.room, &available)?;
+                            poison = true;
+                            if private_controls::retire_own_delivery(
+                                &mut batch,
+                                sek,
+                                &pending.room,
+                                &source.control,
+                            )? {
+                                batch.commit()?;
+                                committed = true;
+                            }
+                            poison = false;
+                            return Ok(Saved::PrivateHeld);
+                        }
+                        {
+                            let batch = store.batch()?;
+                            check_private(&batch)?;
+                            if private_controls::is_rejected_in(
+                                &batch,
+                                sek,
+                                &pending.room,
+                                &source.control,
+                            )? {
+                                return Err(Error::StreamRefused(
+                                    "private Session original Delivery was rejected",
+                                ));
+                            }
+                        }
+                        let PrivateBody::Delivery { package, mark, .. } = &source.control.body
+                        else {
+                            return Err(Error::StreamRefused(
+                                "private Session control is not a Delivery",
+                            ));
+                        };
+                        let opened = {
+                            let mut ring = ring.blocking_lock();
+                            {
+                                let batch = store.batch()?;
+                                check_private(&batch)?;
+                            }
+                            let result = package.open_private_with_ring(
+                                &source.control.author,
+                                &mut ring,
+                                &context,
+                                now.get(),
+                            );
+                            // Expiry/partial failure owns the same durable obligation as success.
+                            if ring.private_needs_save() {
+                                poison = true;
+                                crate::node::prekeys::save_checked(
+                                    store,
+                                    signer,
+                                    &ring,
+                                    check_private,
+                                )?;
+                                poison = false;
+                            }
+                            result
+                        };
+                        {
+                            let batch = store.batch()?;
+                            check_private(&batch)?;
+                        }
+                        match opened {
+                            Ok(crate::node::keypackage::PrivateOpening::Opened(skdm)) => {
+                                Ok(Saved::OpenedPrivate {
+                                    control: source.control,
+                                    carrier: source.carrier,
+                                    authority: source.authority,
+                                    skdm,
+                                })
+                            }
+                            _ => {
+                                let mut batch = store.batch()?;
+                                batch.ruled();
+                                check_private(&batch)?;
+                                poison = true;
+                                private_controls::queue_rejected(
+                                    &mut batch,
+                                    sek,
+                                    &pending.room,
+                                    &source.control,
+                                    &source.retained_receivers,
+                                )?;
+                                batch.commit()?;
+                                committed = true;
+                                poison = false;
+                                Ok(Saved::PrivateUnopenable {
+                                    generation: mark.generation,
+                                    original: source.control.hash(),
+                                })
+                            }
+                        }
+                    }
                     Native::Select {
                         mut queue,
                         heads,
@@ -1816,6 +2422,54 @@ impl Prepared {
                             }
                             recovered_floor = Some(floor);
                         }
+                        if let Origin::Private(source) = &receipt.origin {
+                            let batch = store.batch()?;
+                            check(&batch)?;
+                            source.check(&batch, sek, &pending.room, &pending.me)?;
+                            drop(batch);
+                        }
+                        let legacy = (|| -> Result<bool> {
+                            let Some(gate) = &selected.legacy_private else {
+                                return Ok(false);
+                            };
+                            let batch = store.batch()?;
+                            let governed = gate.check(&batch, sek, &pending.room, &pending.me)?;
+                            drop(batch);
+                            if governed {
+                                check_legacy_release(
+                                    store,
+                                    sek,
+                                    &pending,
+                                    gate.author,
+                                    gate.epoch,
+                                    gate.mark,
+                                )?;
+                            }
+                            Ok(governed)
+                        })();
+                        let legacy_governed = match legacy {
+                            Ok(governed) => governed,
+                            Err(error)
+                                if governance::refreshing(&error)
+                                    || ChannelState::authorization_refreshing(&error)
+                                    || matches!(
+                                        error,
+                                        Error::Storage { .. }
+                                            | Error::MalformedAtRest(_)
+                                            | Error::AtRestLocked
+                                            | Error::AtRestUnlockFailed
+                                    ) =>
+                            {
+                                return Err(error)
+                            }
+                            Err(error) => {
+                                // A permanently excluded public original is an attempted
+                                // delivery, not a queue-head failure retried forever.
+                                receipt.refusal = Some(error);
+                                receipt.floor_wait = None;
+                                return Ok(Saved::Installed(receipt));
+                            }
+                        };
                         let mut restored_drive = false;
                         if receipt.drive
                             && selected.skdm.body.iteration
@@ -1841,7 +2495,10 @@ impl Prepared {
                             restored_drive = restored;
                             drop(view);
                             drop(snapshot);
-                            if restored {
+                            if restored
+                                && !matches!(&receipt.origin, Origin::Private(source)
+                                if source.permission == Permission::Permitted)
+                            {
                                 let body = &selected.skdm.body;
                                 let key = (author, pending.me, body.epoch, body.chain_id);
                                 let floor = session_projection::floor_index::authorized_floor_step(
@@ -1872,7 +2529,9 @@ impl Prepared {
                                 }
                             }
                         }
-                        let binding = if receipt.drive {
+                        let binding = if matches!(&receipt.origin, Origin::Private(_)) {
+                            crate::node::drive::policy_drive_channel(&pending.room)
+                        } else if receipt.drive {
                             drive_channel(&pending.room)
                         } else {
                             pending.room
@@ -1915,6 +2574,20 @@ impl Prepared {
                             .as_deref()
                             .map(|state| ReceiverChain::from_state(state))
                             .transpose()?;
+                        if receipt.drive
+                            && existing.as_ref().is_some_and(|chain| {
+                                !chain.bound_to(
+                                    &binding,
+                                    pending.epoch,
+                                    &selected.skdm.body.author_id,
+                                    selected.skdm.body.chain_id,
+                                )
+                            })
+                        {
+                            return Err(Error::StreamRefused(
+                                "private Session receiver slot has a different key domain",
+                            ));
+                        }
                         if !receipt.drive
                             && existing
                                 .as_ref()
@@ -1999,6 +2672,11 @@ impl Prepared {
                             }
                             (incoming, true, true)
                         };
+                        if matches!(&receipt.origin, Origin::Private(_)) && !covered {
+                            return Err(Error::StreamRefused(
+                                "private Session receiver does not cover original release",
+                            ));
+                        }
                         let snapshot = changed.then(|| store.snapshot()).transpose()?;
                         let mut batch = store.batch()?;
                         if let Some(generation) = pending.removal_generation {
@@ -2047,6 +2725,17 @@ impl Prepared {
                                 } else {
                                     Error::Profile(governance::REFRESHING)
                                 });
+                            }
+                        }
+                        if let Origin::Private(source) = &receipt.origin {
+                            check(&batch)?;
+                            source.check(&batch, sek, &pending.room, &pending.me)?;
+                        }
+                        if let Some(gate) = &selected.legacy_private {
+                            if gate.check(&batch, sek, &pending.room, &pending.me)?
+                                != legacy_governed
+                            {
+                                return Err(Error::Profile(governance::REFRESHING));
                             }
                         }
                         poison = true;
@@ -2134,15 +2823,29 @@ impl Prepared {
                                     selected.normal?,
                                 )?;
                             }
-                            let index = entry_store::EntryIndex::default();
-                            let mut writer = index.write(&mut batch, sek, &pending.room)?;
-                            writer.queue_backfill(slot.0, Some(1))?;
-                            writer.seal()?;
+                            if !matches!(&receipt.origin, Origin::Private(_)) {
+                                let index = entry_store::EntryIndex::default();
+                                let mut writer = index.write(&mut batch, sek, &pending.room)?;
+                                writer.queue_backfill(slot.0, Some(1))?;
+                                writer.seal()?;
+                            }
                         }
                         // **The one exit for an accepted key**: no other return of this arm
                         // accepts. What the install queued and the debt its acceptance computed
                         // (`owed_again`) commit together, or the key is not accepted.
-                        if changed || debt.is_some() {
+                        let private_saved = if let Origin::Private(source) = &receipt.origin {
+                            batch.ruled();
+                            Some(private_controls::queue_held(
+                                &mut batch,
+                                sek,
+                                &pending.room,
+                                &source.control,
+                                &source.retained_receivers,
+                            )?)
+                        } else {
+                            None
+                        };
+                        if changed || debt.is_some() || private_saved.is_some() {
                             if let Some(debt) = &debt {
                                 debt.queue(&mut batch, sek, &pending.room)?;
                             }
@@ -2155,6 +2858,9 @@ impl Prepared {
                                 changed,
                                 debt,
                             };
+                        }
+                        if private_saved.is_some() {
+                            return Ok(Saved::PrivateHeld);
                         }
                         receipt.floor_resolved = covered;
                         receipt.accepted = Some(AcceptedSkdm {
@@ -2194,6 +2900,46 @@ impl Prepared {
             poison = true;
             Err(Error::Profile("key package save worker stopped"))
         });
+        let result = if private {
+            match result {
+                Ok(Saved::Installed(_)) => {
+                    poison = false;
+                    Err(Error::StreamRefused(
+                        "private Session sender key unavailable",
+                    ))
+                }
+                Err(
+                    error @ (Error::Storage { .. }
+                    | Error::MalformedAtRest(_)
+                    | Error::AtRestUnlockFailed
+                    | Error::AtRestLocked),
+                ) => {
+                    poison = true;
+                    Err(error)
+                }
+                Err(error) if governance::refreshing(&error) => {
+                    poison = false;
+                    Err(error)
+                }
+                Err(error @ Error::StreamRefused(_)) => {
+                    poison = false;
+                    Err(error)
+                }
+                Err(Error::Profile("key package save worker stopped")) => {
+                    poison = true;
+                    Err(Error::Profile("key package save worker stopped"))
+                }
+                Err(_) => {
+                    poison = false;
+                    Err(Error::StreamRefused(
+                        "private Session sender key unavailable",
+                    ))
+                }
+                saved => saved,
+            }
+        } else {
+            result
+        };
         Completed {
             pending,
             delta,

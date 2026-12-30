@@ -1241,6 +1241,7 @@ pub enum FfiSessionGapStatus {
         selector: String,
         reason: String,
     },
+    /// Older coverage is unresolved. Offer eligible per-author recovery and separate acknowledgement.
     Unavailable {
         selector: String,
         reason: String,
@@ -2026,7 +2027,7 @@ pub(crate) async fn session_requests_read(
             .filter(|l| l.request.is_some())
             .map(|l| session_entry(l, &HashMap::new()))
             .collect(),
-        note: r.hidden,
+        note: None,
         gap_revision,
         gap_status,
         older,
@@ -2075,10 +2076,7 @@ pub(crate) async fn session_read_page(
         &known,
     )
     .map_err(failed)?;
-    let note = r
-        .hidden
-        .clone()
-        .or_else(|| (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned()));
+    let note = (r.state == OPENING_NOT_RECEIVED).then(|| OPENING_NOT_RECEIVED.to_owned());
     Ok(FfiSessionRead {
         instance: instance.to_vec(),
         entries: r
@@ -5057,9 +5055,11 @@ impl VoxClient {
 
     /// Explicitly request one bounded peer-history quantum, or inspect/resume/cancel its saved state.
     /// Watchers and cache-only room reads never call this operation.
+    /// Private recovery requires `peer`; optional `author` and `before` must be supplied together.
     ///
     /// # Errors
     /// Malformed action or binding, changed node/room, or current authorization refusal.
+    #[allow(clippy::too_many_arguments)] // Existing history action with its explicit private selectors.
     pub async fn room_history_demand(
         &self,
         room: String,
@@ -5067,9 +5067,13 @@ impl VoxClient {
         instance: Vec<u8>,
         action: String,
         before: Option<String>,
+        peer: Option<String>,
+        author: Option<String>,
         request: Option<Vec<u8>>,
     ) -> Result<FfiHistoryDemandStatus, VoxError> {
-        use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+        use vox_core::node::api::{
+            HistoryDemandAction as Action, HistoryDemandPhase as Phase, PrivateHistorySelection,
+        };
         let channel_id = digest(&room, "room id")?;
         let actor = input_fingerprint(&node)?;
         let instance: [u8; 16] = instance
@@ -5081,7 +5085,29 @@ impl VoxClient {
                     .map_err(|_| failed("The history request must contain exactly 16 bytes."))
             })
             .transpose()?;
+        if action != "private-recover" && (peer.is_some() || author.is_some()) {
+            return Err(failed("Private history selectors require private-recover."));
+        }
         let action = match action.as_str() {
+            "private-recover" if request.is_none() => {
+                Action::PrivateRecover {
+                    peer: input_fingerprint(peer.as_deref().ok_or_else(|| {
+                        failed("Private recovery requires its donor fingerprint.")
+                    })?)?,
+                    selection: match (author.as_deref(), before.as_deref()) {
+                        (Some(author), Some(entry)) => Some(PrivateHistorySelection::Before {
+                            author: input_fingerprint(author)?,
+                            entry: digest(entry, "entry")?,
+                        }),
+                        (None, None) => None,
+                        _ => {
+                            return Err(failed(
+                                "Private recovery requires author and before together.",
+                            ))
+                        }
+                    },
+                }
+            }
             "newest" if request.is_none() && before.is_none() => Action::Newest,
             "older" if request.is_none() => Action::Older {
                 before: digest(
@@ -5154,6 +5180,7 @@ impl VoxClient {
     }
 
     /// Explicitly recover or retry the exact saved room Session gap. Never fetches on read.
+    /// An old donor-wide gap recovers eligible per-author history without completing older coverage.
     pub async fn recover_session_gap(
         &self,
         room: String,
@@ -5171,12 +5198,15 @@ impl VoxClient {
             instance,
             "recover-session-gap".into(),
             None,
+            None,
+            None,
             Some(selector.to_vec()),
         )
         .await
     }
 
-    /// Acknowledge only an unavailable old scope; the daemon retains its audit, not recovery.
+    /// End only an unresolved old scope's recovery obligation, retaining its audit.
+    /// Does not recover records, settle receipts or keys, or establish complete coverage.
     pub async fn acknowledge_session_gap(
         &self,
         room: String,
@@ -5193,6 +5223,8 @@ impl VoxClient {
             node,
             instance,
             "acknowledge-session-gap".into(),
+            None,
+            None,
             None,
             Some(selector.to_vec()),
         )
@@ -7091,7 +7123,7 @@ impl VoxClient {
                         .filter(|line| entries.contains(&line.id))
                         .map(|line| session_entry(line, &HashMap::new()))
                         .collect(),
-                    note: r.hidden,
+                    note: None,
                     gap_revision,
                     gap_status,
                     older: 0,

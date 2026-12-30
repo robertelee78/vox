@@ -24,7 +24,7 @@ use crate::time::Ms;
 
 const MAX_RECORD: usize = 256 * 1024;
 
-use crate::node::sessionstream::current::GenerationSources;
+use crate::node::sessionstream::scoped::GenerationSources;
 
 /// A single bounded native-transport operation, not entitlement. Its cursor
 /// crosses only authenticated control enumeration and individually admitted

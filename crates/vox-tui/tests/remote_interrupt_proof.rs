@@ -1524,9 +1524,10 @@ fn a_sender_is_told_how_each_addressee_can_be_reached() {
         "PRODUCT (staging): the Codex-shaped session's `vox room post --work` failed: {o:?}"
     );
 
-    // ---- (1) alice's node reads bob's hello, which says how that session is reached ----
+    // ---- (1) public hello carries an opaque participant and protocol/platform, no route ----
+    let bob_public = support::own_public_participant(bob, &room, "codex-thread-1");
     let is_hello = |row: &serde_json::Value| {
-        row["envelope"]["type"] == "hello" && row["envelope"]["from"] == "codex-thread-1"
+        row["envelope"]["type"] == "hello" && row["envelope"]["from"] == bob_public
     };
     let read = until(
         alice,
@@ -1541,11 +1542,11 @@ fn a_sender_is_told_how_each_addressee_can_be_reached() {
         .find(is_hello)
         .unwrap_or_else(|| panic!("APPARATUS: the hello `until` found is gone: {read:?}"));
     println!("[proof] alice reads bob's hello: {}", hello["envelope"]);
-    assert_eq!(
-        hello["envelope"]["data"]["wake"].as_str(),
-        Some("turn"),
-        "PRODUCT: a session with no wake endpoint must say in its hello that it is reached at its \
-         turn (data.wake = turn); alice reads: {}",
+    assert!(
+        hello["envelope"]["data"].get("wake").is_none()
+            && hello["envelope"]["data"].get("session").is_none()
+            && !hello.to_string().contains("codex-thread-1"),
+        "PRODUCT: public hello exposed private source/route metadata: {}",
         hello["envelope"]
     );
     // Which machine: the same one this proof runs on, since every node here does.
@@ -1598,9 +1599,9 @@ fn a_sender_is_told_how_each_addressee_can_be_reached() {
     let (to_bob, to_carol) = (told("bob"), told("carol"));
     println!("[proof] alice is told:\n  {to_bob}\n  {to_carol}");
     assert!(
-        to_bob.contains("urgent will not interrupt it"),
-        "PRODUCT: an urgent message to a node whose sessions cannot be interrupted must say so: \
-         {to_bob}"
+        to_bob.contains("public room delivery follows the recipient's local policy")
+            && !to_bob.contains("interrupt"),
+        "PRODUCT: a public sender was told private interruptibility: {to_bob}"
     );
     assert!(
         to_bob.contains("you trust it") && to_bob.contains("it trusts you"),
@@ -1617,7 +1618,7 @@ fn a_sender_is_told_how_each_addressee_can_be_reached() {
          claim (ADR-020 §4.9b): {to_bob}"
     );
     assert!(
-        to_carol.contains("none of its sessions has announced itself in this room"),
+        to_carol.contains("no current public participant has announced in this room"),
         "PRODUCT: a node none of whose sessions announced itself must be reported so: {to_carol}"
     );
     assert!(

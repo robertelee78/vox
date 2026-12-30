@@ -135,7 +135,7 @@ pub(crate) async fn offer(
     // **A share is a post, and follows a post's hop rule** (ADR-020 §9, V210-121): it answers
     // what woke the session, and spends a hop of that budget. An urgent share with a fresh one
     // would let two agents wake each other for ever by sharing.
-    let (re, hops, thread, mut notes) = crate::room_cli::answers(
+    let (re, hops, thread, notes) = crate::room_cli::answers(
         &mut client,
         channel_id,
         paths,
@@ -161,10 +161,23 @@ pub(crate) async fn offer(
             e.data = serde_json::json!({ "note": note });
         }
         if let Some(session) = session {
-            e.from = session;
+            e.from =
+                vox_core::node::public_participant::for_public_action(paths, &channel_id, &session)
+                    .map_err(AppError::Usage)?;
+            if let Some(data) = e.data.as_object_mut() {
+                data.insert(
+                    vox_agentcomms::version::CLAIMS_KEY.into(),
+                    vox_agentcomms::version::CLAIM_RULES.into(),
+                );
+                data.insert(
+                    vox_agentcomms::version::VOX_KEY.into(),
+                    crate::coord::VERSION.into(),
+                );
+            }
         }
         e
     };
+    crate::room_cli::announce_post_origin(paths, &mut client, channel_id, &env.to_text()).await?;
     let identity = crate::omp_identity::environment_guard(paths)?;
     let shared = shares_of(
         client
@@ -184,15 +197,6 @@ pub(crate) async fn offer(
             "the daemon did not say what it shares".into(),
         ));
     };
-    if opts.urgent {
-        let me = client
-            .me()
-            .map(|d| vox_core::node::link::b32_encode(&d))
-            .unwrap_or_default();
-        if let Some(line) = crate::wake::uninterruptible(paths, &me, &env.to) {
-            notes.push(line);
-        }
-    }
     Ok(Offered {
         row,
         room: channel_id,

@@ -91,9 +91,13 @@ pub(super) enum Tree {
     ChronOpenSessions,
     #[cfg(feature = "authority-candidate")]
     CurrentByAuthor,
+    PrivateAuthorRecords,
+    PrivateAuthors,
 }
 
-const TREES: usize = 47 + cfg!(feature = "authority-candidate") as usize;
+// Slot 47 belongs to CurrentByAuthor even when that feature is disabled. Never reuse a
+// feature-dependent on-disk slot: both the old 47-root and 48-root headers remain readable.
+const TREES: usize = 50;
 
 impl Tree {
     fn index(self) -> usize {
@@ -147,6 +151,8 @@ impl Tree {
             Self::ChronOpenSessions => 46,
             #[cfg(feature = "authority-candidate")]
             Self::CurrentByAuthor => 47,
+            Self::PrivateAuthorRecords => 48,
+            Self::PrivateAuthors => 49,
         }
     }
 }
@@ -170,6 +176,8 @@ pub(super) struct Header {
     pub building: Option<Building>,
     pub activity: ActivityState,
     pub locality: bool,
+    pub private_author_ready: bool,
+    pub private_author_after: Option<u64>,
 }
 
 /// Fixed-size progress, never a list of sources, fields, or pages. Work roots stay
@@ -215,6 +223,8 @@ impl Default for Header {
             building: None,
             activity: ActivityState::default(),
             locality: false,
+            private_author_ready: false,
+            private_author_after: None,
         }
     }
 }
@@ -222,8 +232,8 @@ impl Default for Header {
 impl Header {
     fn bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut e = Encoder::new();
-        e.array(14)
-            .uint(2)
+        e.array(16)
+            .uint(3)
             .uint(self.next)
             .uint(self.revision)
             .array(TREES);
@@ -261,13 +271,18 @@ impl Header {
         }
         self.activity.put(&mut e);
         e.uint(u64::from(self.locality)).uint(self.publication);
+        e.uint(u64::from(self.private_author_ready))
+            .array(usize::from(self.private_author_after.is_some()));
+        if let Some(after) = self.private_author_after {
+            e.uint(after);
+        }
         Zeroizing::new(e.finish())
     }
 
     fn read(bytes: &[u8]) -> Result<Self> {
         let mut d = Decoder::new(bytes);
         let shape = (d.array()?, d.uint()?);
-        if !matches!(shape, (12, 1) | (14, 2)) {
+        if !matches!(shape, (12, 1) | (14, 2) | (16, 3)) {
             return Err(invalid("Session index header version"));
         }
         let next = d.uint()?;
@@ -279,7 +294,7 @@ impl Header {
             || (stored_trees != TREES
                 && !matches!(
                     stored_trees,
-                    26 | 29 | 30 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 47
+                    26 | 29 | 30 | 35 | 36 | 37 | 38 | 39 | 40 | 41 | 47 | 48
                 ))
         {
             return Err(invalid("Session index header roots"));
@@ -389,7 +404,7 @@ impl Header {
             _ => return Err(invalid("Session build state option")),
         };
         let activity = ActivityState::read(&mut d, next)?;
-        let locality = if shape.1 == 2 {
+        let locality = if shape.1 >= 2 {
             match d.uint()? {
                 0 => false,
                 1 => true,
@@ -398,7 +413,25 @@ impl Header {
         } else {
             false
         };
-        let publication = if shape.1 == 2 { d.uint()? } else { 0 };
+        let publication = if shape.1 >= 2 { d.uint()? } else { 0 };
+        let private_author_ready = if shape.1 >= 3 {
+            match d.uint()? {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("private author index readiness")),
+            }
+        } else {
+            false
+        };
+        let private_author_after = if shape.1 >= 3 {
+            match d.array()? {
+                0 => None,
+                1 => Some(d.uint()?),
+                _ => return Err(invalid("private author index cursor")),
+            }
+        } else {
+            None
+        };
         d.finish()?;
         if stored_trees < 36 {
             // Preserve all original private locators and bodies. The new derived open-only
@@ -434,6 +467,8 @@ impl Header {
             activity,
             locality,
             publication,
+            private_author_ready,
+            private_author_after,
         })
     }
 }
@@ -977,7 +1012,7 @@ impl<'a, 's> Write<'a, 's> {
     /// Retire at most `limit` old records/paths. Shared descriptor references (Groups and
     /// logical dedup) do not own their values; their owning tree deletes each record once.
     pub fn cleanup(&mut self, limit: usize) -> Result<bool> {
-        const ALL: [Tree; TREES] = [
+        const ALL: &[Tree] = &[
             Tree::PrivateHash,
             Tree::PrivateArrival,
             Tree::Candidates,
@@ -1027,6 +1062,8 @@ impl<'a, 's> Write<'a, 's> {
             Tree::ChronOpenSessions,
             #[cfg(feature = "authority-candidate")]
             Tree::CurrentByAuthor,
+            Tree::PrivateAuthorRecords,
+            Tree::PrivateAuthors,
         ];
         self.working = true;
         for _ in 0..limit {
@@ -1053,6 +1090,7 @@ impl<'a, 's> Write<'a, 's> {
                         | Tree::PrivateHash
                         | Tree::PrivateArrival
                         | Tree::PrivateUnread
+                        | Tree::PrivateAuthors
                         | Tree::Files
                         | Tree::OpeningHash
                         | Tree::Counts

@@ -64,6 +64,17 @@ extension Phone {
                                                before: before)
     }
 
+    /// A distinct, explicit recovery or acknowledgement using the displayed room gap selector.
+    func sessionGapAction(_ room: String, instance: Data, selector: String,
+                          acknowledge: Bool) async throws -> FfiHistoryDemandStatus {
+        let node = try sessionsNode
+        if acknowledge {
+            return try await node.acknowledgeSessionGap(room: room, instance: instance,
+                                                        selector: selector)
+        }
+        return try await node.recoverSessionGap(room: room, instance: instance, selector: selector)
+    }
+
     /// The request `reference` of the Session `s` of `room`, with what became of it, read by its
     /// reference from the node's request index: no transcript is walked to find it.
     func sessionRequest(_ room: String, _ s: FfiSession, reference: String) async throws -> FfiSessionRead {

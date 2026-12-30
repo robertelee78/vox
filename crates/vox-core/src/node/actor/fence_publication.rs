@@ -1123,11 +1123,12 @@ impl Work {
             let (expected, present) = self
                 .turn(move |room, store, now| {
                     let inputs = room.sender_publication_revision(store, &recipient, now)?;
+                    let legacy_drive = drive && room.sender_uses_legacy_session_sources();
                     let expected = sha256_concat(&[
                         b"vox/sender-publication/v1",
                         &inputs,
                         &prekey,
-                        &[u8::from(trusted), u8::from(drive)],
+                        &[u8::from(trusted), u8::from(legacy_drive)],
                     ]);
                     let present = room
                         .fence_manifest(

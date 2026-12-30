@@ -2146,12 +2146,9 @@ pub fn parse_command(line: &str, ui: &UiState, vm: &ViewModel) -> Option<Parsed>
                 "room Session coverage is unknown; refresh before acting".into(),
             ));
         };
-        let Some((action, selector)) = gap.status.action() else {
+        let Some((_, selector)) = gap.status.actions().find(|(action, _)| *action == verb) else {
             return Some(Parsed::Refused(gap.status.note()));
         };
-        if action != verb {
-            return Some(Parsed::Refused(gap.status.note()));
-        }
         let instance = room.session_instance?;
         return Some(Parsed::Core(Command::SessionGapAction {
             channel_id: channel,

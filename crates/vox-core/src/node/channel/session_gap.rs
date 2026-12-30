@@ -4,8 +4,8 @@ use super::{
     open_segment, seal_segment, Decoder, Digest32, Encoder, Error, Result, SegmentKind, Sek,
 };
 use crate::node::api::{SessionGapSnapshot, SessionGapStatus};
-use crate::node::history_demand::{Bounds, PrivatePlan};
-use crate::node::sessionstream::{Cursor, Locator};
+use crate::node::history_demand::Bounds;
+use crate::node::sessionstream::Locator;
 use crate::node::store::{Batch, Snapshot};
 use serde::{Deserialize, Serialize};
 
@@ -43,13 +43,6 @@ pub(super) struct Scope {
     pub pull_grant: Digest32,
 }
 
-pub(super) struct LiveBoundary {
-    pub scope: Scope,
-    pub previous: Option<Cursor>,
-    pub after: u64,
-    pub skipped: bool,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Boundary {
@@ -82,6 +75,9 @@ struct Gap {
     chunk: Option<Bounds>,
     inventory_done: bool,
     positions: Vec<Locator>,
+    /// Scheduling only: the last author attempted, not evidence of coverage or receipt.
+    #[serde(default)]
+    recovery_after: Option<Digest32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,96 +303,6 @@ pub(crate) fn snapshot(
     })
 }
 
-/// Called only by the live cursor's native save, before committing either owner.
-pub(super) fn observe_in(
-    batch: &mut Batch<'_>,
-    sek: &Sek,
-    room: &Digest32,
-    live: &LiveBoundary,
-) -> Result<()> {
-    if live.after == 0 {
-        return Ok(());
-    }
-    let mut state = read_batch(batch, sek, room)?;
-    let previous = live.previous.as_ref().filter(|cursor| {
-        cursor.incarnation == live.scope.incarnation
-            && cursor.after > 0
-            && cursor.after <= live.after
-    });
-    let boundary = state
-        .boundaries
-        .iter()
-        .position(|held| held.scope.donor == live.scope.donor);
-    let changed = boundary.is_some_and(|at| state.boundaries[at].scope != live.scope);
-    for gap in &mut state.gaps {
-        if gap.scope.donor == live.scope.donor && gap.scope != live.scope {
-            gap.phase = Phase::Unavailable;
-            gap.reason = "The saved donor incarnation, room instance or Drive grant changed; this old interval was not recovered".into();
-        }
-    }
-    if live.skipped && !changed {
-        if let Some(previous) = previous.filter(|previous| previous.after < live.after) {
-            let lo = previous.after + 1;
-            if let Some(held) = state.gaps.iter_mut().find(|held| {
-                held.scope == live.scope
-                    && held.phase == Phase::Recoverable
-                    && held.chunk.is_none()
-                    && lo <= held.hi.saturating_add(1)
-                    && held.lo <= live.after
-            }) {
-                held.lo = held.lo.min(lo);
-                held.hi = held.hi.max(live.after);
-                held.examined = held.lo - 1;
-            } else {
-                if state.gaps.len() == MAX_GAPS {
-                    return Err(Error::StreamRefused("Session gap storage is full; recover or acknowledge an unavailable interval before following can advance"));
-                }
-                let selector = crate::identity::rng::random_array::<16>()?;
-                if state.gaps.iter().any(|held| held.selector == selector) {
-                    return Err(Error::Profile("Session gap selector collision"));
-                }
-                state.gaps.push(Gap {
-                    selector,
-                    scope: live.scope,
-                    lo,
-                    hi: live.after,
-                    examined: lo - 1,
-                    generation: 0,
-                    phase: Phase::Recoverable,
-                    reason: String::new(),
-                    chunk: None,
-                    inventory_done: false,
-                    positions: Vec::new(),
-                });
-            }
-        }
-    }
-    let order = state.revision.checked_add(1).ok_or_else(bad)?;
-    if let Some(at) = boundary {
-        let held = &mut state.boundaries[at];
-        if !changed && live.after < held.after {
-            return Err(Error::StreamRefused(CHANGED));
-        }
-        if changed {
-            held.examined = None;
-        }
-        held.scope = live.scope;
-        held.after = live.after;
-        held.order = order;
-    } else {
-        if state.boundaries.len() == super::AUTHORS_HARD_LIMIT {
-            return Err(Error::SizeLimitExceeded("Session gap donor bound"));
-        }
-        state.boundaries.push(Boundary {
-            scope: live.scope,
-            after: live.after,
-            examined: None,
-            order,
-        });
-    }
-    save(batch, sek, room, state)
-}
-
 pub(super) fn scope(
     snapshot: &Snapshot,
     sek: &Sek,
@@ -413,138 +319,121 @@ pub(super) fn scope(
         ))
 }
 
-fn chunk(gap: &Gap) -> Bounds {
-    let lo = gap.examined + 1;
-    let hi = lo.saturating_add(31).min(gap.hi);
-    Bounds {
-        head: gap.scope.incarnation,
-        lo,
-        hi,
-        entries: (hi - lo + 1) as usize,
-    }
-}
-
-fn plan(gap: &Gap, complete: bool) -> PrivatePlan {
-    PrivatePlan {
-        donor: gap.scope.donor,
-        grant: gap.scope.pull_grant,
-        inventory_done: gap.inventory_done,
-        positions: gap.positions.clone(),
-        gap: Some(GapRequest {
-            selector: gap.selector,
+/// Read the original gap identity and scheduling hint without attributing its interval.
+pub(super) fn author_recovery(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    selector: [u8; 16],
+) -> Result<(Scope, GapRequest, Option<Digest32>)> {
+    let state = read_snapshot(snapshot, sek, room)?;
+    let gap = state
+        .gaps
+        .iter()
+        .find(|gap| gap.selector == selector)
+        .ok_or(Error::StreamRefused(CHANGED))?;
+    Ok((
+        gap.scope,
+        GapRequest {
+            selector,
             generation: gap.generation,
-            complete,
-        }),
-    }
+            complete: false,
+        },
+        gap.recovery_after,
+    ))
 }
 
-pub(super) fn begin_in(
+pub(super) fn author_recovery_current(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+    request: GapRequest,
+    instance: [u8; 16],
+    donor: Digest32,
+    author: Digest32,
+) -> Result<()> {
+    let state = read_snapshot(snapshot, sek, room)?;
+    let gap = state
+        .gaps
+        .iter()
+        .find(|gap| gap.selector == request.selector)
+        .ok_or(Error::StreamRefused(CHANGED))?;
+    if request.complete
+        || gap.generation != request.generation
+        || gap.scope.instance != instance
+        || gap.scope.donor != donor
+        || gap.phase != Phase::Unavailable
+        || gap.recovery_after != Some(author)
+    {
+        return Err(Error::StreamRefused(CHANGED));
+    }
+    Ok(())
+}
+
+pub(super) fn begin_author_recovery_in(
     batch: &mut Batch<'_>,
     sek: &Sek,
     room: &Digest32,
     selector: [u8; 16],
-    current: Scope,
-    advertised: u64,
-) -> Result<(Bounds, PrivatePlan)> {
+    expected_generation: u64,
+    author: Digest32,
+    current_instance: [u8; 16],
+) -> Result<GapRequest> {
     let mut state = read_batch(batch, sek, room)?;
     let generation = state.revision.checked_add(1).ok_or_else(bad)?;
     let gap = state
         .gaps
         .iter_mut()
         .find(|gap| gap.selector == selector)
-        .ok_or(Error::StreamRefused(
-            "the saved Session gap is unavailable; refresh its status",
-        ))?;
-    if gap.scope != current || gap.hi > advertised || gap.phase == Phase::Unavailable {
+        .ok_or(Error::StreamRefused(CHANGED))?;
+    if gap.generation != expected_generation || gap.scope.instance != current_instance {
         return Err(Error::StreamRefused(CHANGED));
     }
-    let bounds = *gap.chunk.get_or_insert_with(|| {
-        let lo = gap.examined + 1;
-        let hi = lo.saturating_add(31).min(gap.hi);
-        Bounds {
-            head: gap.scope.incarnation,
-            lo,
-            hi,
-            entries: (hi - lo + 1) as usize,
-        }
-    });
-    gap.phase = Phase::Recovering;
     gap.generation = generation;
-    gap.reason.clear();
-    let result = (bounds, plan(gap, false));
+    gap.recovery_after = Some(author);
+    gap.phase = Phase::Unavailable;
+    gap.reason =
+        "An author page was selected; coverage of the original discontinuity remains unknown."
+            .into();
+    let request = GapRequest {
+        selector,
+        generation,
+        complete: false,
+    };
     save(batch, sek, room, state)?;
-    Ok(result)
+    Ok(request)
 }
 
-/// The exact saved inventory or native receipt list is checkpointed before another ask.
-/// Every locator removed by the caller already has its original durable native receipt.
-pub(super) fn checkpoint_in(
+pub(super) fn finish_author_recovery_in(
     batch: &mut Batch<'_>,
     sek: &Sek,
     room: &Digest32,
-    bounds: Bounds,
-    next: PrivatePlan,
-) -> Result<(Bounds, PrivatePlan)> {
-    let request = next
-        .gap
-        .ok_or(Error::Profile("Session gap receipt has no selector"))?;
+    request: GapRequest,
+    author: Digest32,
+    current_instance: [u8; 16],
+    reason: &str,
+) -> Result<bool> {
     let mut state = read_batch(batch, sek, room)?;
-    let at = state
+    let generation = state.revision.checked_add(1).ok_or_else(bad)?;
+    let Some(gap) = state
         .gaps
-        .iter()
-        .position(|gap| gap.selector == request.selector)
-        .ok_or(Error::StreamRefused(CHANGED))?;
-    let gap = &mut state.gaps[at];
-    if gap.phase != Phase::Recovering
-        || gap.chunk != Some(bounds)
-        || gap.scope.donor != next.donor
-        || gap.scope.pull_grant != next.grant
-        || request.complete
-        || request.generation != gap.generation
-        || next.positions.len() > 32
-        || (!next.inventory_done && !next.positions.is_empty())
-        || next.positions.iter().enumerate().any(|(i, locator)| {
-            locator.id < bounds.lo
-                || locator.id > bounds.hi
-                || (i > 0 && next.positions[i - 1].id >= locator.id)
-        })
-        || (gap.inventory_done
-            && (!next.inventory_done
-                || next
-                    .positions
-                    .iter()
-                    .any(|locator| !gap.positions.contains(locator))))
-    {
-        return Err(Error::StreamRefused(CHANGED));
-    }
-    gap.inventory_done = next.inventory_done;
-    gap.positions = next.positions;
-    let result = if gap.inventory_done && gap.positions.is_empty() {
-        gap.examined = bounds.hi;
-        if gap.examined == gap.hi {
-            let result = (bounds, plan(gap, true));
-            let scope = gap.scope;
-            let through = gap.hi;
-            if let Some(boundary) = state
-                .boundaries
-                .iter_mut()
-                .find(|boundary| boundary.scope == scope)
-            {
-                boundary.examined = Some(boundary.examined.map_or(through, |old| old.max(through)));
-                boundary.order = state.revision.checked_add(1).ok_or_else(bad)?;
-            }
-            state.gaps.remove(at);
-            result
-        } else {
-            gap.chunk = Some(chunk(gap));
-            gap.inventory_done = false;
-            (*gap.chunk.as_ref().ok_or_else(bad)?, plan(gap, false))
-        }
-    } else {
-        (bounds, plan(gap, false))
+        .iter_mut()
+        .find(|gap| gap.selector == request.selector)
+    else {
+        return Ok(false);
     };
+    if request.complete
+        || gap.generation != request.generation
+        || gap.scope.instance != current_instance
+        || gap.phase != Phase::Unavailable
+        || gap.recovery_after != Some(author)
+    {
+        return Ok(false);
+    }
+    gap.generation = generation;
+    gap.reason = reason.chars().take(MAX_REASON / 4).collect();
     save(batch, sek, room, state)?;
-    Ok(result)
+    Ok(true)
 }
 
 pub(super) fn pause_in(
@@ -564,14 +453,13 @@ pub(super) fn pause_in(
     if generation.is_some_and(|expected| expected != gap.generation) {
         return Err(Error::StreamRefused(CHANGED));
     }
-    if gap.phase != Phase::Unavailable {
-        gap.phase = if unavailable {
-            Phase::Unavailable
-        } else {
-            Phase::Blocked
-        };
-        gap.reason = reason.chars().take(MAX_REASON / 4).collect();
-    }
+    gap.generation = state.revision.checked_add(1).ok_or_else(bad)?;
+    gap.phase = if unavailable || gap.phase == Phase::Unavailable {
+        Phase::Unavailable
+    } else {
+        Phase::Blocked
+    };
+    gap.reason = reason.chars().take(MAX_REASON / 4).collect();
     save(batch, sek, room, state)?;
     Ok(true)
 }

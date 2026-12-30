@@ -343,10 +343,22 @@ fn run_of(runs: &[(u64, u64)], seq: u64) -> Option<(u64, u64)> {
     runs.iter().copied().find(|&(a, b)| a <= seq && seq <= b)
 }
 
+/// Per-author private exchange observations, scoped to this connection and room.
+#[derive(Default)]
+struct ScopedAuthor {
+    acknowledged: Option<(u64, u64)>,
+    hint: Option<crate::node::sessionstream::scoped::Have>,
+    receipt_due: bool,
+}
+
+// Includes the map node and the largest inline hint, not allocator overhead.
+const SCOPED_AUTHOR_KEPT_BYTES: usize = 256;
+
 struct Peer {
     authors: BTreeMap<Digest32, PeerAuthor>,
+    scoped: BTreeMap<Digest32, ScopedAuthor>,
     /// What this record keeps, as [`HAVE_KEPT_BYTES`] counts it: [`RECORD_KEPT_BYTES`] and its
-    /// rows ([`PeerAuthor::kept_bytes`]).
+    /// public rows ([`PeerAuthor::kept_bytes`]) and scoped author rows.
     kept: usize,
     /// The connection's quinn handle: a record of a closed one is removed before the peer's
     /// bound in the room is read ([`Holdings::others`]).
@@ -354,12 +366,6 @@ struct Peer {
     version: tokio::sync::watch::Sender<u64>,
     #[cfg(feature = "authority-candidate")]
     renew_service: bool,
-    /// The peer's private Session anchor as its last Have that carried one told it (only a
-    /// peer that found a record it may serve this node, `Frame::PrivateHolding`), with how many
-    /// private announcements this connection received: each one, the same number again
-    /// included, is private news for the asking (`private::Asking`). An observation of the
-    /// donor, never a permission.
-    private: Option<(crate::node::sessionstream::Cursor, u64)>,
     /// The size of the largest own-feed receipt (`Query::Head(peer)` under Control) this node
     /// served the peer on this connection: what ends the tell-only loop toward a departed
     /// author once it covers its departure ([`standing`]).
@@ -433,12 +439,12 @@ impl Holdings {
                 });
                 vacant.insert(Peer {
                     authors: BTreeMap::new(),
+                    scoped: BTreeMap::new(),
                     kept: RECORD_KEPT_BYTES,
                     quinn: quinn.clone(),
                     version: tokio::sync::watch::Sender::new(0),
                     #[cfg(feature = "authority-candidate")]
                     renew_service: false,
-                    private: None,
                     receipt_served: 0,
                     exchanged: None,
                     fork_asks: BTreeMap::new(),
@@ -470,6 +476,196 @@ impl Holdings {
             true
         });
         others
+    }
+
+    /// Find a live existing connection and reserve one bounded author row if needed.
+    /// Serial-only callbacks cannot create a connection record.
+    fn scoped_row(
+        peers: &mut HashMap<(Digest32, Digest32, u64), Peer>,
+        key: (Digest32, Digest32, u64),
+        author: Digest32,
+    ) -> Option<(&mut ScopedAuthor, &tokio::sync::watch::Sender<u64>)> {
+        let others = Self::others(peers, key);
+        let entry = peers.get_mut(&key)?;
+        if entry.quinn.close_reason().is_some() {
+            return None;
+        }
+        if !entry.scoped.contains_key(&author) {
+            if entry.scoped.len() >= crate::log::history::MAX_CONTEXT_AUTHORS
+                || others + entry.kept + SCOPED_AUTHOR_KEPT_BYTES > HAVE_KEPT_BYTES
+            {
+                let error = crate::wire::WireError::ProtocolLimits;
+                entry.quinn.close(
+                    crate::transport::quic::close_code(error),
+                    error.to_string().as_bytes(),
+                );
+                return None;
+            }
+            entry.kept += SCOPED_AUTHOR_KEPT_BYTES;
+        }
+        Some((entry.scoped.entry(author).or_default(), &entry.version))
+    }
+
+    /// The peer acknowledged a policy only in the named author's membership namespace.
+    pub(crate) fn scoped_acknowledged_policy(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+        author: Digest32,
+        author_membership: u64,
+        revision: u64,
+    ) {
+        let mut peers = lock(&self.peers);
+        let Some((row, version)) = Self::scoped_row(&mut peers, (room, peer, serial), author)
+        else {
+            return;
+        };
+        let next = match row.acknowledged {
+            Some((membership, old)) if membership == author_membership => {
+                (membership, old.max(revision))
+            }
+            _ => (author_membership, revision),
+        };
+        if row.acknowledged != Some(next) {
+            row.acknowledged = Some(next);
+            version.send_modify(|at| *at = at.wrapping_add(1));
+        }
+    }
+
+    /// Retain an admitted hint. Even an unchanged explicit Have is news: it may
+    /// bootstrap policy again after a refusal or a change in local authority.
+    pub(crate) fn scoped_have_received(
+        &self,
+        peer: Digest32,
+        serial: u64,
+        have: crate::node::sessionstream::scoped::Have,
+    ) {
+        let mut peers = lock(&self.peers);
+        let Some((row, version)) =
+            Self::scoped_row(&mut peers, (have.room, peer, serial), have.author)
+        else {
+            return;
+        };
+        row.hint = Some(have);
+        version.send_modify(|at| *at = at.wrapping_add(1));
+    }
+
+    /// A committed permission push makes its author's actual policy receipt due.
+    pub(crate) fn scoped_policy_receipt_due(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+        author: Digest32,
+    ) {
+        let mut peers = lock(&self.peers);
+        let Some((row, version)) = Self::scoped_row(&mut peers, (room, peer, serial), author)
+        else {
+            return;
+        };
+        if !row.receipt_due {
+            row.receipt_due = true;
+            version.send_modify(|at| *at = at.wrapping_add(1));
+        }
+    }
+
+    /// Snapshot due authors; the caller resolves each receipt from current native state.
+    pub(crate) fn scoped_due_receipts(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+    ) -> Vec<Digest32> {
+        let peers = lock(&self.peers);
+        peers
+            .get(&(room, peer, serial))
+            .filter(|entry| entry.quinn.close_reason().is_none())
+            .map(|entry| {
+                entry
+                    .scoped
+                    .iter()
+                    .filter_map(|(author, row)| row.receipt_due.then_some(*author))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Claim a due receipt before sending. On failure the caller must mark it due again.
+    pub(crate) fn scoped_take_receipt(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+        author: Digest32,
+    ) -> bool {
+        let mut peers = lock(&self.peers);
+        let Some(entry) = peers
+            .get_mut(&(room, peer, serial))
+            .filter(|entry| entry.quinn.close_reason().is_none())
+        else {
+            return false;
+        };
+        entry
+            .scoped
+            .get_mut(&author)
+            .is_some_and(|row| std::mem::take(&mut row.receipt_due))
+    }
+
+    /// Snapshot admitted hints, bounded by the per-connection author limit.
+    pub(crate) fn scoped_hints(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+    ) -> Vec<crate::node::sessionstream::scoped::Have> {
+        let peers = lock(&self.peers);
+        peers
+            .get(&(room, peer, serial))
+            .filter(|entry| entry.quinn.close_reason().is_none())
+            .map(|entry| {
+                entry
+                    .scoped
+                    .values()
+                    .filter_map(|row| row.hint.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take one admitted hint without copying it.
+    pub(crate) fn scoped_take_hint(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+        author: Digest32,
+    ) -> Option<crate::node::sessionstream::scoped::Have> {
+        let mut peers = lock(&self.peers);
+        peers
+            .get_mut(&(room, peer, serial))
+            .filter(|entry| entry.quinn.close_reason().is_none())?
+            .scoped
+            .get_mut(&author)?
+            .hint
+            .take()
+    }
+
+    /// The peer's acknowledged membership and revision, without conflating memberships.
+    pub(crate) fn scoped_policy_ack(
+        &self,
+        room: Digest32,
+        peer: Digest32,
+        serial: u64,
+        author: Digest32,
+    ) -> Option<(u64, u64)> {
+        let peers = lock(&self.peers);
+        peers
+            .get(&(room, peer, serial))
+            .filter(|entry| entry.quinn.close_reason().is_none())?
+            .scoped
+            .get(&author)?
+            .acknowledged
     }
 
     /// The connection's loop subscribes to its peer's Have. On a closed connection the watch
@@ -510,22 +706,19 @@ impl Holdings {
     /// A Have the peer sent on connection `conn`. A HOLDING is the peer saying what it serves
     /// for the room (ADR-054), so it is news for that connection's loop each time it comes,
     /// changed or not: a loop parked on a refusal must hear when the room reopens or its
-    /// serving authority changes. A private section is private news
-    /// each time, a same-number one included (`ruling-private-tip.md`). Returns its version on
-    /// that connection (0 once it is closed: not kept).
+    /// serving authority changes. Returns its version on that connection (0 once closed).
     pub(crate) fn merge(
         self: &Arc<Self>,
         room: Digest32,
         peer: Digest32,
         conn: &VoxConnection,
         have: &[AuthorHave],
-        private: Option<crate::node::sessionstream::Cursor>,
     ) -> u64 {
         let mut peers = lock(&self.peers);
         let Some((entry, others)) = self.entry(&mut peers, room, peer, conn) else {
             return 0;
         };
-        let mut news = !have.is_empty();
+        let news = !have.is_empty();
         for author in have {
             if Self::replace(entry, others, author, false).is_none() {
                 // Past the peer's bound in the room: this connection is closed, and its record
@@ -533,11 +726,6 @@ impl Holdings {
                 conn.close(crate::wire::WireError::ProtocolLimits);
                 return 0;
             }
-        }
-        if let Some(told) = private {
-            let heard = entry.private.as_ref().map_or(0, |(_, heard)| *heard);
-            entry.private = Some((told, heard.wrapping_add(1)));
-            news = true;
         }
         if news {
             entry.version.send_modify(|at| *at = at.wrapping_add(1));
@@ -573,19 +761,6 @@ impl Holdings {
         lock(&self.peers)
             .get(&(room, peer, serial))
             .is_some_and(|p| p.exchanged == Some(epoch))
-    }
-
-    /// The private Session anchor peer `peer` last told on connection `serial`, if any, and how
-    /// many private announcements that connection received.
-    pub(crate) fn private_tip(
-        &self,
-        room: Digest32,
-        peer: Digest32,
-        serial: u64,
-    ) -> Option<(crate::node::sessionstream::Cursor, u64)> {
-        lock(&self.peers)
-            .get(&(room, peer, serial))
-            .and_then(|p| p.private.clone())
     }
 
     /// This node served the peer, on connection `conn`, the receipt of its own feed through
@@ -1709,11 +1884,9 @@ pub(crate) struct ArchiveOwed {
     pub(crate) fence: Arc<Fence>,
 }
 
-/// A person's saved private archive request (ruling (b), build order 6), owed only to the
-/// connection of its original donor, whose numbering its positions are: its original binding,
-/// bounds (the donor incarnation is `bounds.head`) and Drive grant (`plan.grant`), with the
-/// plan's progress since it was owed. Another donor's locators are never a substitute. Its
-/// pages are admitted under this capability (binding and fence), not under a later copy.
+/// A saved private archive request owed only to its original donor. Its original binding,
+/// bounded page, scoped plan and fence remain the admission capability; another donor's
+/// observations are never a substitute.
 #[derive(Clone)]
 pub(crate) struct PrivateOwed {
     pub(crate) room: Digest32,
@@ -1730,28 +1903,11 @@ pub(crate) struct PrivateSettled {
     pub outcome: std::result::Result<(), String>,
 }
 
-/// The private Session debt the loops ask from: saved private requests, each room's private
-/// news (local key, floor, opening and evidence changes that can make old automatic debt
-/// runnable while no tip moves) with its permission-change serial (the news that can change
-/// what this node may serve a peer), and the requests that ended since the actor last took them.
+/// Saved private requests and the requests that ended since the actor last took them.
 #[derive(Default)]
 struct PrivateDebt {
     owed: BTreeMap<super::RequestId, PrivateOwed>,
-    news: HashMap<Digest32, PrivateNews>,
     settled: Vec<PrivateSettled>,
-}
-
-#[derive(Default)]
-struct PrivateNews {
-    revision: u64,
-    permission: u64,
-    readiness: u64,
-}
-
-enum PrivateChange {
-    Wake,
-    Permission,
-    ControlsReady,
 }
 
 /// What one live request asks: its author and its want. Whatever head it names, it asks the
@@ -3045,7 +3201,7 @@ impl Frontier {
         self.change();
     }
 
-    /// The first saved private request of `room` owed to `donor`'s connection.
+    /// Return the original capability only to its selected donor's connection.
     pub(super) fn private_owed(
         &self,
         room: Digest32,
@@ -3058,8 +3214,8 @@ impl Frontier {
             .map(|(request, owed)| (*request, owed.clone()))
     }
 
-    /// A private request's page was saved natively: its plan advances; once its inventory is
-    /// done and no position remains it is complete, owed no more, and the actor settles it.
+    /// A private page was saved natively: advance its original plan, and settle only when
+    /// that plan reports the bounded request examined.
     pub(super) fn private_progress(
         &self,
         request: super::RequestId,
@@ -3096,9 +3252,8 @@ impl Frontier {
         }
     }
 
-    /// A private request cannot go on as saved (its donor, incarnation, grant or interval no
-    /// longer authorize it, or a page failed its native admission): owed no more, and the actor
-    /// pauses it with `reason` until the person resumes or cancels it.
+    /// A private request cannot continue under its original capability or its admission failed:
+    /// retire its active debt and let the actor pause the saved request with `reason`.
     pub(super) fn private_stopped(
         &self,
         request: super::RequestId,
@@ -3129,53 +3284,29 @@ impl Frontier {
         std::mem::take(&mut lock(&self.private).settled)
     }
 
-    /// How many times `room`'s private news was raised: a loop that found no private work at
-    /// one value looks again only at another, or at a new private tip of its peer.
-    pub(super) fn private_news(&self, room: Digest32) -> u64 {
-        lock(&self.private)
-            .news
-            .get(&room)
-            .map_or(0, |news| news.revision)
-    }
-
-    fn private_serial(&self, room: Digest32, stored: Option<u64>) -> super::private::Serial {
-        let private = lock(&self.private);
-        let news = private.news.get(&room);
-        super::private::Serial {
-            permission: news.map_or(0, |n| n.permission),
-            stored,
-            readiness: news.map_or(0, |n| n.readiness),
-        }
+    pub(super) fn private_news_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
     }
 
     /// A local change that can make `room`'s old automatic private debt runnable, or a waiting
     /// private page admissible (a key, floor, opening, projection, trust or governance change):
     /// every loop of the room plans its private debt again.
     pub(crate) fn private_wake(&self, room: Digest32) {
-        self.private_news_raise(room, PrivateChange::Wake);
+        self.private_news_raise(room);
     }
 
     /// A committed change in what a peer may receive invalidates every discovery walk.
     pub(crate) fn private_permission(&self, room: Digest32) {
-        self.private_news_raise(room, PrivateChange::Permission);
+        self.private_news_raise(room);
     }
 
     /// Even an ordinary chat post can bring a prefix back to the current head.
     /// Wake both loops without treating that alone as a change to access.
     pub(crate) fn private_controls_ready(&self, room: Digest32) {
-        self.private_news_raise(room, PrivateChange::ControlsReady);
+        self.private_news_raise(room);
     }
 
-    fn private_news_raise(&self, room: Digest32, change: PrivateChange) {
-        let mut private = lock(&self.private);
-        let news = private.news.entry(room).or_default();
-        news.revision = news.revision.wrapping_add(1);
-        match change {
-            PrivateChange::Wake => {}
-            PrivateChange::Permission => news.permission = news.permission.wrapping_add(1),
-            PrivateChange::ControlsReady => news.readiness = news.readiness.wrapping_add(1),
-        }
-        drop(private);
+    fn private_news_raise(&self, room: Digest32) {
         lock(&self.inner).quiet.remove(&room);
         #[cfg(feature = "authority-candidate")]
         self.rearm_current(room);
@@ -4580,11 +4711,31 @@ pub(crate) async fn run(connection: Arc<Connection>) {
         connection.fence.retire();
         result
     };
-    // Before either half opens a stream.
+    // The incoming private control path requires this connection's record even if
+    // the peer answers the probe before either public half starts.
+    let _ = connection
+        .holdings
+        .open(connection.room, connection.peer, &connection.conn);
+    // The private-format probe is independent of public history progress.
+    let (supported, private_support) = tokio::sync::watch::channel(None);
+    let probe = tokio::spawn(super::scoped_private::probe(
+        Arc::clone(&connection),
+        supported.clone(),
+    ));
+    // Before either public half opens a stream.
     connection.introduce().await;
-    let (tell, ask) = tokio::join!(async { ended(tell(&connection).await) }, async {
-        ended(ask(&connection).await)
-    });
+    let (tell, ask, ()) = tokio::join!(
+        async { ended(tell(&connection).await) },
+        async { ended(ask(&connection).await) },
+        async {
+            tokio::select! {
+                biased;
+                () = connection.fence.retired() => {}
+                () = super::scoped_private::run(&connection, private_support) => {}
+            }
+        },
+    );
+    probe.abort();
     for result in [tell, ask] {
         if let Err(error) = result {
             if matches!(
@@ -4639,13 +4790,7 @@ pub(crate) async fn run(connection: Arc<Connection>) {
 /// peer's knowledge of it: a shrink of this node's own holdings is not told (an answer corrects
 /// the peer, as before).
 async fn tell(c: &Connection) -> Result<()> {
-    let (cell, mut tip) = {
-        let room = c.shared.lock().await;
-        (room.room_snapshot(), room.private_tip())
-    };
-    // This node's private Sessions as this peer may be told them (`private::Telling`): a
-    // bounded, resumable discovery walk and what it last told; no permission result is kept.
-    let mut telling = super::private::Telling::default();
+    let cell = c.shared.lock().await.room_snapshot();
     // Permission news of the room (`Frontier::private_permission`), subscribed before the
     // first look.
     let mut frontier = c.frontier.changed.subscribe();
@@ -4674,38 +4819,6 @@ async fn tell(c: &Connection) -> Result<()> {
                 compared = None;
             }
         }
-        // The private section goes only to a peer the room's last publication counts eligible
-        // for its private Sessions, and only once a native discovery quantum found a retained,
-        // unexpired record the serve's own per-record check would give it: the newest such
-        // position, with this node's donor incarnation. A peer permitted nothing is told
-        // nothing. Its write is fenced on the authority that decision ran under. While the room
-        // cannot decide (its governance refreshing, its Session upgrade work running), the walk
-        // keeps its progress and what it told, takes no step and tells nothing, and resumes
-        // once at the first publication that can decide.
-        let tip_now = tip.borrow_and_update().clone();
-        let deciding = if c.serving.private().is_some() {
-            let serial = c
-                .frontier
-                .private_serial(c.room, snapshot.private_permission());
-            match snapshot.private_peer(&c.peer) {
-                Some(true) => {
-                    telling.news(&tip_now, serial, &snapshot);
-                    telling.advance(c).await?;
-                    true
-                }
-                None => {
-                    telling.undecided(serial, &snapshot);
-                    false
-                }
-                Some(false) => {
-                    telling.reset();
-                    true
-                }
-            }
-        } else {
-            telling.reset();
-            true
-        };
         // Reannounce just the peer's own current row, not the archive.
         // This also wakes a peer refused while the service proof was stale.
         #[cfg(feature = "authority-candidate")]
@@ -4823,25 +4936,12 @@ async fn tell(c: &Connection) -> Result<()> {
                 c.frontier.handed.notify_one();
             }
         }
-        // Nothing is written while the room cannot decide: an unwritten anchor stays unsent.
-        if let Some(tell) = deciding.then(|| telling.take()).flatten() {
-            let have = Frame::PrivateHolding(Vec::new(), tell.anchor.clone());
-            if let Err(error) = send_have(c, have, Some(tell.authority)).await {
-                // Not written: told again when the connection may write (`until_news`).
-                telling.unsent(tell);
-                c.refused(error, before)?;
-                continue;
-            }
-            telling.told(tell);
-        }
         tokio::select! {
             biased;
             () = c.fence.retired() => return Ok(()),
             changed = published.changed() => if changed.is_err() { return Ok(()) },
             changed = peer_have.changed() => if changed.is_err() { return Ok(()) },
-            changed = tip.changed() => if changed.is_err() { return Ok(()) },
             changed = frontier.changed() => if changed.is_err() { return Ok(()) },
-            () = telling.ready() => {}
         }
     }
 }
@@ -5182,7 +5282,6 @@ async fn ask(c: &Connection) -> Result<()> {
     let mut continued: Option<(Ask, BTreeSet<Digest32>, Marked<'_>)> = None;
     #[cfg(feature = "authority-candidate")]
     let mut original_continued = false;
-    let mut private = super::private::Asking::default();
     #[cfg(feature = "authority-candidate")]
     let mut fence = super::fence::Asking::new(c);
     #[cfg(feature = "authority-candidate")]
@@ -5283,7 +5382,7 @@ async fn ask(c: &Connection) -> Result<()> {
         #[cfg(feature = "authority-candidate")]
         let mut original = None;
         #[cfg(feature = "authority-candidate")]
-        if member && continued.is_none() && !fence.yielded && !private.yielded {
+        if member && continued.is_none() && !fence.yielded {
             match super::fence::turn(c, &mut fence).await {
                 Ok(true) => {
                     fence.yielded = true;
@@ -5299,25 +5398,6 @@ async fn ask(c: &Connection) -> Result<()> {
         }
         #[cfg(feature = "authority-candidate")]
         let original_selected = original.is_some();
-        #[cfg(not(feature = "authority-candidate"))]
-        let original_selected = false;
-        // Private Sessions (ruling correction 2): one exchange of a saved private request owed
-        // to this donor, of the old automatic private debt, or of the peer's newer private tip.
-        // After one, the next turn goes to the public plan first (`Asking::yielded`).
-        let skipped = std::mem::take(&mut private.yielded);
-        if member && continued.is_none() && !skipped && !original_selected {
-            match super::private::ask(c, &mut private).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    private.yielded = true;
-                    continue;
-                }
-                Err(error) => {
-                    c.refused(error, before)?;
-                    continue;
-                }
-            }
-        }
         #[cfg(feature = "authority-candidate")]
         let fence_skipped = std::mem::take(&mut fence.yielded);
         #[cfg(not(feature = "authority-candidate"))]
@@ -5388,7 +5468,7 @@ async fn ask(c: &Connection) -> Result<()> {
             },
         };
         let Some((ask, received, mark)) = next else {
-            if skipped || fence_skipped {
+            if fence_skipped {
                 // The public plan had nothing: the next bounded auxiliary turn may run.
                 continue;
             }
@@ -5431,7 +5511,7 @@ async fn ask(c: &Connection) -> Result<()> {
                                 && now.is_member(&c.peer)
                                 && now.history().map(Arc::as_ptr) == history.as_ref().map(Arc::as_ptr)
                         });
-                        if !same || private.undecided() {
+                        if !same {
                             break;
                         }
                     }

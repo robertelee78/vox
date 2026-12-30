@@ -60,7 +60,7 @@ vox-sockdrops = { path = "../vox-sockdrops" }
 # dependency the model exists and nothing can use it.
 vox-agentcomms = { path = "../vox-agentcomms" }
 vox-text = { path = "../vox-text" }
-ratatui.workspace = true
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 crossterm.workspace = true
 # Verified images drawn inline in the timeline (ADR-028 F-11).
 ratatui-image.workspace = true

@@ -237,7 +237,11 @@ fn a_retry_is_one_operation_and_a_conflict_is_explicit() {
         rt.block_on(post_raw(
             alice,
             room.cid,
-            &claim_text("a1", "dup-res", "op-race-0002"),
+            &claim_text(
+                &support::own_public_participant(alice, r, "a1"),
+                "dup-res",
+                "op-race-0002",
+            ),
         ));
     }
     let o = alice.vox(
@@ -303,7 +307,11 @@ fn a_retry_is_one_operation_and_a_conflict_is_explicit() {
     rt.block_on(post_raw(
         alice,
         room.cid,
-        &claim_text("a1", "c-two", "op-conflict-03"),
+        &claim_text(
+            &support::own_public_participant(alice, r, "a1"),
+            "c-two",
+            "op-conflict-03",
+        ),
     ));
     consumer.wait("the earlier entry re-emitted as a conflict", |ls| {
         let c: Vec<_> = ls

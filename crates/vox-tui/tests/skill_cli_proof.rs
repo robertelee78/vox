@@ -76,15 +76,14 @@
 //! entry; posts (plain, `--re`, typed from stdin, `--type ask|blocked`, `--urgent`), and a post
 //! to another node says what to expect of it; claims (twice with one `--op`), board, renew,
 //! release, handoff and decline; `vox room sessions --json` says `"can_drive":true` to Codex and
-//! `false` to Claude Code for OpenCode's open Session; Codex reads inside it, and its `--say` and
-//! `--file` are taken; Claude Code is told "Only members opencode-proof trusts with drive see
-//! inside this Session." and its `--say` is refused "does not trust you with drive"; a keyring
+//! lists no OpenCode Session to Claude Code; Codex reads inside it, and its `--say` and
+//! `--file` are taken; Claude Code's read and `--say` match unknown-id controls; a keyring
 //! change's passphrase from a file is refused; share, share list and stop, ping, `vox agent
 //! send`, `vox agent doctor`, `vox agent room`; Claude Code's turn carries alice's message. `vox
 //! room get` reaches its daemon's forward on an ephemeral loopback port, which the sandbox keeps
 //! closed, so it runs outside the harness, as Claude Code's node in the repo. Mutants, each red
 //! as PRODUCT: every Session's `can_drive` said false (red at Codex's `--json`); the Session view
-//! shown to a member without drive (red at Claude Code's "Only members").
+//! shown to a member without drive (red at Claude Code's unknown-id comparisons).
 
 #[path = "../../vox-core/tests/support/watchdog.rs"]
 mod watchdog;
@@ -1474,6 +1473,10 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
             "vox agent send ./report.json --note \"the numbers you asked for\"".to_owned(),
             "vox agent doctor".to_owned(),
             format!("vox agent room {room}"),
+            format!("vox room session {room} unknown-session-skill-control"),
+            format!(
+                "vox room session {room} unknown-session-skill-control --say \"carry on with e2\""
+            ),
             format!(
                 "vox trust drive {} --identity-passphrase-file ./report.json",
                 fp["codex-proof"]
@@ -1508,22 +1511,23 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
         said_ok(n, &lines, &outs, 6, &["how is the codec going?"]);
         said_ok(n, &lines, &outs, 12, &[wire]);
         assert!(
-            outs[15]
-                .lines()
-                .any(|l| l.contains(&open_with_drive) && l.contains("\"can_drive\":false")),
-            "PRODUCT: Claude Code's node holds no drive from OpenCode's, and `vox room sessions \
-             --json` did not say `\"can_drive\":false` for OpenCode's Session {s}:\n{}",
+            !outs[15].contains(&open_with_drive) && !outs[15].contains(&opencode_session),
+            "PRODUCT: read-only Claude Code learned OpenCode's private Session from the listing:\n{}",
             outs[15]
         );
-        said_ok(
-            n,
-            &lines,
-            &outs,
-            16,
-            &["Only members opencode-proof trusts with drive see inside this Session."],
-        );
-        said_refused(n, &lines, &outs, 17, &["does not trust you with drive"]);
-        for i in 18..lines.len() - 1 {
+        let unknown_read = lines.len() - 3;
+        let unknown_say = lines.len() - 2;
+        for i in [16, 17, unknown_read, unknown_say] {
+            said_refused(n, &lines, &outs, i, &["no Session in this room is named"]);
+        }
+        for (hidden, unknown) in [(16, unknown_read), (17, unknown_say)] {
+            assert_eq!(
+                outs[hidden].replace(s, "<session>"),
+                outs[unknown].replace("unknown-session-skill-control", "<session>"),
+                "PRODUCT: read-only Claude Code's Session query disclosed private existence"
+            );
+        }
+        for i in 18..unknown_read {
             said_ok(n, &lines, &outs, i, &[]);
         }
         // trust.md: a keyring change's passphrase is typed at a terminal, and Vox takes it from
@@ -1538,8 +1542,8 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
         );
     }
     // trust.md: drive taken back. OpenCode's operator takes Codex's drive back, typed; the stand-in
-    // session then writes a line. Codex's node keeps what it already read inside the Session and
-    // sees nothing newer, and its `"can_drive"` is false.
+    // session then writes a line. Codex's node no longer lists or selects that private Session;
+    // its direct read gives the same answer as an unknown identifier.
     let (ok, shown) = typed_vox(&[
         "trust",
         "read",
@@ -1561,10 +1565,7 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
     let mut listed = String::new();
     while Instant::now() < deadline {
         listed = as_codex(&["room", "sessions", &room, "--json"]);
-        if listed.lines().any(|l| {
-            l.contains(&format!("\"id\":\"{opencode_session}\""))
-                && l.contains("\"can_drive\":false")
-        }) {
+        if !listed.contains(&opencode_session) {
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -1572,6 +1573,8 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
     stand_in_prompt("written after drive was taken back");
     std::thread::sleep(Duration::from_secs(3));
     let kept = as_codex(&["room", "session", &room, &opencode_session]);
+    let unknown = "unknown-session-revoked-control";
+    let unknown_read = as_codex(&["room", "session", &room, unknown]);
     let own = {
         let (_, out, err) = vox(&[
             "room",
@@ -1592,15 +1595,16 @@ fn each_harness_loads_the_pack_and_is_asked_for_the_repos_room() {
         "APPARATUS (staging): the stand-in's new line never showed in its own node's view: {own}"
     );
     assert!(
-        listed
-            .lines()
-            .any(|l| l.contains(&format!("\"id\":\"{opencode_session}\""))
-                && l.contains("\"can_drive\":false"))
-            && kept.contains("carry on")
+        !listed.contains(&opencode_session)
+            && unknown_read.contains("no Session in this room is named")
             && !kept.contains("written after drive was taken back"),
-        "PRODUCT: trust.md says that when drive is taken back, `\"can_drive\"` is false, what was \
-         already read stays readable and nothing written after shows; Codex's node listed:\n\
-         {listed}\nand read:\n{kept}"
+        "PRODUCT: withdrawal must hide the Session while the author still reads the new line; \
+         Codex's node listed:\n{listed}\nand read:\n{kept}"
+    );
+    assert_eq!(
+        kept.replace(&opencode_session, "<session>"),
+        unknown_read.replace(unknown, "<session>"),
+        "PRODUCT: withdrawn Session differs from the unknown-id control"
     );
 
     // files.md: `vox room get`. It reaches the daemon's forward on an ephemeral loopback port,

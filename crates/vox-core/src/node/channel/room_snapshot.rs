@@ -44,17 +44,6 @@ pub(crate) struct RoomSnapshot {
     history: Option<Arc<held_history::HeldHistory>>,
     /// The room's generation at this publication: what a Have told from `history` credits.
     generation: u64,
-    /// The peers this room's private serve would answer now (room and peer preconditions,
-    /// `ChannelState::private_have_peers`); a Have tells each of them only a position a native
-    /// discovery found it may be served (`pull::tell`). Empty while this node cannot serve
-    /// private Sessions; `None` while the room cannot decide (its governance refreshing, its
-    /// Session upgrade work running): then nobody is told anything and a teller keeps its walk
-    /// until a publication that can decide.
-    private_peers: Option<BTreeSet<Digest32>>,
-    /// The room's private permission generation as this publication read it: moved by every
-    /// committed Session floor or floor-source change (`private_index::permission_generation`).
-    /// `None`: unreadable.
-    private_permission: Option<u64>,
 }
 
 /// Where a room publishes its [`RoomSnapshot`]; empty while the room is poisoned, locked or gone.
@@ -96,18 +85,6 @@ impl RoomSnapshotCell {
 impl RoomSnapshot {
     pub(crate) fn room(&self) -> Digest32 {
         self.admission.room
-    }
-    /// Whether this room's private serve would answer `peer` now (ruling (b)); `None` while the
-    /// room cannot decide (`private_peers`). Not read authorization: a Have tells such a peer
-    /// only what a native discovery found servable.
-    pub(crate) fn private_peer(&self, peer: &Digest32) -> Option<bool> {
-        self.private_peers
-            .as_ref()
-            .map(|peers| peers.contains(peer))
-    }
-    /// The private permission generation this publication read (`private_permission`).
-    pub(crate) fn private_permission(&self) -> Option<u64> {
-        self.private_permission
     }
     pub(crate) fn epoch(&self) -> u64 {
         self.admission.epoch
@@ -393,12 +370,6 @@ impl ChannelState {
                 })
                 .flatten(),
             generation: self.gen.load(std::sync::atomic::Ordering::Acquire),
-            private_permission: super::session_projection::private_index::permission_generation(
-                store,
-                &self.channel_id,
-            )
-            .ok(),
-            private_peers: self.private_have_peers(store),
             authors,
             left,
         })

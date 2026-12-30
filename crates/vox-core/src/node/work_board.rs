@@ -305,13 +305,45 @@ pub async fn page(handle: &NodeHandle, room: Digest32, query: Query) -> Result<P
         arrival: query.after.as_ref().map_or(head.arrival, |c| c.arrival),
     };
     let mut input = Input::default();
+    let mut participant_after = None;
+    loop {
+        let Reply::Participants {
+            rows,
+            next,
+            examined,
+        } = handle
+            .room_history(
+                room,
+                HistoryQuery::Participants {
+                    through,
+                    after: participant_after,
+                },
+            )
+            .await?
+        else {
+            return Err("unexpected public participant input".into());
+        };
+        input.examine(examined)?;
+        for row in rows {
+            input.admit(row)?;
+        }
+        match next {
+            Some(next) if participant_after != Some(next) => participant_after = Some(next),
+            Some(_) => return Err("public participant input did not advance".into()),
+            None => break,
+        }
+    }
     let mut after = None;
     loop {
-        let filters = TYPES
-            .iter()
-            .map(|s| Filter::Type((*s).into()))
-            .chain(std::iter::once(Filter::NoticeCandidates))
-            .collect();
+        let kinds = if query.section == Section::Work {
+            TYPES
+        } else {
+            COORDINATION
+        };
+        let mut filters: Vec<_> = kinds.iter().map(|s| Filter::Type((*s).into())).collect();
+        if query.section == Section::Work {
+            filters.push(Filter::NoticeCandidates);
+        }
         let Reply::CursorPage(page) = handle
             .room_history(
                 room,
@@ -617,15 +649,18 @@ fn project(
         ..
     } = input;
     posts.sort_by_key(|p| (p.created_millis, p.entry_hash));
-    // Keep the established board's version participation input exactly as before. Work replies
-    // are additional read evidence, not a new coordination/version authority model.
+    // Claims retain their canonical operation input. Participation additionally includes
+    // indexed latest witnesses for every stamped public type, including custom types.
     let coordination: Vec<_> = posts
         .iter()
         .filter(|p| COORDINATION.contains(&p.envelope.kind.as_str()))
         .cloned()
         .collect();
     let fold = claim::fold(&coordination, VERSION, at);
-    let table = version::version_table(&coordination, me, &members, VERSION, at, &fold);
+    let participants = version::public_participants(&posts, &members, VERSION, at, &fold);
+    let refused = participants
+        .iter()
+        .any(|p| p.author != me && p.stamp != version::Stamp::Match);
     let by_hash: BTreeMap<_, _> = posts.iter().map(|p| (p.entry_hash, p)).collect();
     let expiry = (retention != 0)
         .then(|| {
@@ -643,6 +678,16 @@ fn project(
         .values()
         .filter_map(State::lapses_at)
         .chain(expiry)
+        .chain(
+            participants
+                .iter()
+                .map(|p| {
+                    p.last_millis
+                        .saturating_add(version::PARTICIPATION_HORIZON_MILLIS)
+                        .saturating_add(1)
+                })
+                .filter(|deadline| *deadline > at),
+        )
         .chain(std::iter::once(at.saturating_add(30_000)))
         .min()
         .unwrap_or(at.saturating_add(30_000))
@@ -667,7 +712,7 @@ fn project(
             }
         }
         Section::Participants => {
-            for p in &table.participants {
+            for p in &participants {
                 out.push(Row::Participant(p.clone()))?;
                 if out.more {
                     break;
@@ -742,6 +787,23 @@ fn project(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_owned();
+                if let Ok(Some(witness)) = claim::adoption(e) {
+                    if let Some(original) = by_hash
+                        .get(&witness)
+                        .filter(|original| original.envelope.kind == claim::CLAIM)
+                        .filter(|_| {
+                            fold.outcomes.get(&p.entry_hash) == Some(&claim::Outcome::Applied)
+                        })
+                    {
+                        let prior = Owner {
+                            author: original.author,
+                            session: original.envelope.from.clone(),
+                        };
+                        if let Some(blocker) = blocked.remove(&(prior, key.clone())) {
+                            blocked.insert((owner.clone(), key.clone()), blocker);
+                        }
+                    }
+                }
                 if e.kind == envelope::work::BLOCKED {
                     blocked.insert((owner, key), p);
                 } else if [
@@ -826,7 +888,7 @@ fn project(
         cursor,
         me,
         version: VERSION.into(),
-        refused: table.refused(),
+        refused,
         entries,
         last,
         rows: out.rows,

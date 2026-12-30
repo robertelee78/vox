@@ -8,7 +8,6 @@ use crate::node::channel::session_projection::{
     CompletedProjection, PendingProjection, ProjectionWork,
 };
 use crate::node::store::Store;
-use std::collections::VecDeque;
 
 pub(super) enum IngressReason {
     Native(std::sync::Weak<()>),
@@ -315,6 +314,7 @@ impl Node {
                 .map_err(|_| "the node is locking; attention was not saved")?;
             Ok((profile.store_handle(), owner, channel, authority, secret))
         })();
+        let paths = self.paths.clone();
         let (store, owner, channel, authority, secret) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -364,7 +364,7 @@ impl Node {
                             }
                         }
                     }
-                    channel.attention(&store, owner, expected_instance, operation, clock())
+                    channel.attention(&store, &paths, owner, expected_instance, operation, clock())
                 };
                 let saved = decided.and_then(|decided| match decided {
                     crate::node::channel::Attention::Answer(reply) => Ok(reply),
@@ -539,11 +539,6 @@ pub(super) enum Completed {
 pub(super) enum Saved {
     Session(SessionSaved),
     Prelude(SessionWrite),
-    OutboundPackage {
-        package: Option<crate::node::keypackage::KeyPackage>,
-        removal_generation: u64,
-        reservation: Option<crate::node::prekeys::OneTimeReservation>,
-    },
 }
 
 /// Selected public inputs and a ring owner, never a ring guard. Only the native package
@@ -604,7 +599,7 @@ impl Work {
         channel: &mut ChannelState,
         store: &Arc<Store>,
         owner: Arc<()>,
-        holders: &BTreeSet<Digest32>,
+        private: &PrivateServing,
         now: crate::time::Ms,
     ) -> crate::error::Result<Prepared> {
         // Direct/ingress append sampled this turn's clock when building its SessionEntry,
@@ -633,7 +628,14 @@ impl Work {
             }
         }
         channel
-            .prepare_pending_session(store, owner, holders, self.write, now)
+            .prepare_pending_session_guarded(
+                store,
+                owner,
+                &private.holders,
+                self.write,
+                now,
+                private.incarnation,
+            )
             .map(|pending| Prepared::Session(Box::new(pending)))
     }
 }
@@ -717,41 +719,12 @@ pub(super) struct SessionContinuation {
     after: After,
 }
 
-struct DriveRelease {
-    member: Digest32,
-    skdm: crate::group::skdm::Skdm,
-    generation: u64,
-}
-
-struct DriveChain {
-    remaining: VecDeque<DriveRelease>,
-    ensure: bool,
-    guard: Option<computer::ComputerPolicyGuard>,
-    retry_owed: BTreeSet<Digest32>,
-}
-
 enum After {
     Append(String),
     Ingress(String),
     Drive {
         ensure: bool,
         guard: Option<computer::ComputerPolicyGuard>,
-    },
-    SealPackage {
-        posted_as: (Digest32, Digest32, Digest32),
-        member: Digest32,
-        generation: u64,
-        chain: DriveChain,
-    },
-    Package {
-        posted_as: (Digest32, Digest32, Digest32),
-        member: Digest32,
-        generation: u64,
-        chain: DriveChain,
-        reservation: Option<crate::node::prekeys::OneTimeReservation>,
-    },
-    Delivered {
-        chain: DriveChain,
     },
 }
 
@@ -790,36 +763,9 @@ impl SessionContinuation {
         &self.instance
     }
 
-    /// A real committed package names this OTP even when its room/attachment is retired
-    /// before actor cache bookkeeping. Keep that receipt on the exact original owner.
-    pub(super) fn mark_confirmed_package(&mut self) {
-        if let After::Package {
-            reservation: Some(reservation),
-            ..
-        } = &self.after
-        {
-            reservation.mark_named();
-        }
-    }
-
-    /// Actual native uncertainty follows the reservation's identity even after attachment
-    /// retirement. No Node/current-room lookup can lose or misapply this ownership.
-    pub(super) fn mark_unconfirmed_package(&mut self) {
-        if let After::Package {
-            reservation: Some(reservation),
-            ..
-        } = &self.after
-        {
-            reservation.mark_uncertain();
-        }
-    }
-
     pub(super) fn guard(&self) -> Option<&computer::ComputerPolicyGuard> {
         match &self.after {
             After::Drive { guard, .. } => guard.as_ref(),
-            After::SealPackage { chain, .. }
-            | After::Package { chain, .. }
-            | After::Delivered { chain } => chain.guard.as_ref(),
             _ => None,
         }
     }
@@ -1185,9 +1131,7 @@ impl Node {
             if let Some(reply) = reply {
                 let outcome = match &saved {
                     Saved::Session(saved) => session_outcome(saved),
-                    Saved::Prelude(_) | Saved::OutboundPackage { .. } => {
-                        Outcome::Failed(Fault::ChannelNotOpen)
-                    }
+                    Saved::Prelude(_) => Outcome::Failed(Fault::ChannelNotOpen),
                 };
                 let _ = reply.send(outcome);
             }
@@ -1201,64 +1145,6 @@ impl Node {
                 continuation.lifetime = Some(lifetime);
                 self.continue_owned_session(room, write, continuation, reply)
                     .await;
-                return;
-            }
-            Saved::OutboundPackage {
-                package,
-                removal_generation,
-                reservation,
-            } => {
-                let SessionContinuation {
-                    instance,
-                    attachment,
-                    after,
-                    ..
-                } = continuation;
-                let After::SealPackage {
-                    posted_as,
-                    member,
-                    generation,
-                    mut chain,
-                } = after
-                else {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Outcome::Failed(Fault::Internal));
-                    }
-                    return;
-                };
-                if let Some(package) = package {
-                    let continuation = SessionContinuation {
-                        instance,
-                        attachment,
-                        lifetime: Some(lifetime),
-                        after: After::Package {
-                            posted_as,
-                            member,
-                            generation,
-                            chain,
-                            reservation,
-                        },
-                    };
-                    self.continue_owned_session(
-                        room,
-                        SessionWrite::Package {
-                            package,
-                            removal_generation,
-                            generation,
-                            mark: None,
-                        },
-                        continuation,
-                        reply,
-                    )
-                    .await;
-                } else {
-                    drop(reservation);
-                    chain.retry_owed.insert(member);
-                    self.next_owned_drive_release(
-                        room, instance, attachment, lifetime, chain, reply,
-                    )
-                    .await;
-                }
                 return;
             }
         };
@@ -1292,17 +1178,10 @@ impl Node {
                 drop(lifetime);
                 Box::pin(self.begin_owned_private_drive(room, true, None, None, None)).await;
             }
-            (
-                After::Drive { ensure, guard },
-                SessionSaved::Drive {
-                    refresh,
-                    releases,
-                    key_changed,
-                },
-            ) => {
-                if key_changed.is_some() {
-                    self.note_local_append(&room);
-                }
+            (After::Drive { ensure, guard }, SessionSaved::Drive { refresh }) => {
+                // Controls and delivery intents are durable in the private store. The
+                // existing connection loops discover them; no public package is authored.
+                self.serving.private_tick();
                 self.say_session_news(&room).await;
                 if refresh == SessionRefresh::Progressed {
                     let continuation = SessionContinuation {
@@ -1318,24 +1197,6 @@ impl Node {
                         reply,
                     )
                     .await;
-                } else if refresh == SessionRefresh::Complete && !releases.is_empty() {
-                    let chain = DriveChain {
-                        remaining: releases
-                            .into_iter()
-                            .map(|(member, skdm, generation)| DriveRelease {
-                                member,
-                                skdm,
-                                generation,
-                            })
-                            .collect(),
-                        ensure,
-                        guard,
-                        retry_owed: BTreeSet::new(),
-                    };
-                    self.next_owned_drive_release(
-                        room, instance, attachment, lifetime, chain, reply,
-                    )
-                    .await;
                 } else if matches!(refresh, SessionRefresh::Waiting(_)) {
                     if let Some(reply) = reply {
                         let _ = reply.send(Outcome::Done);
@@ -1346,38 +1207,6 @@ impl Node {
                 } else if let Some(reply) = reply {
                     let _ = reply.send(Outcome::Done);
                 }
-            }
-            (
-                After::Package {
-                    posted_as,
-                    member,
-                    generation,
-                    chain,
-                    reservation,
-                },
-                SessionSaved::Package { package, .. },
-            ) => {
-                // Only an actual successful package append consumes this OTP/cache identity.
-                self.note_key_package_posted(posted_as, &package);
-                drop(reservation);
-                self.note_local_append(&room);
-                let continuation = SessionContinuation {
-                    instance,
-                    attachment,
-                    lifetime: Some(lifetime),
-                    after: After::Delivered { chain },
-                };
-                self.continue_owned_session(
-                    room,
-                    SessionWrite::Delivered { member, generation },
-                    continuation,
-                    reply,
-                )
-                .await;
-            }
-            (After::Delivered { chain }, SessionSaved::Delivered) => {
-                self.next_owned_drive_release(room, instance, attachment, lifetime, chain, reply)
-                    .await;
             }
             _ => {
                 if let Some(reply) = reply {
@@ -1425,119 +1254,6 @@ impl Node {
             reply,
         ))
         .await;
-    }
-
-    async fn next_owned_drive_release(
-        &mut self,
-        room: Digest32,
-        instance: SharedChannel,
-        attachment: u64,
-        lifetime: Arc<Lifetime>,
-        mut chain: DriveChain,
-        reply: Reply,
-    ) {
-        while let Some(release) = chain.remaining.pop_front() {
-            if let Some(guard) = &chain.guard {
-                if let Err(error) = guard.active(self.computer.as_ref()) {
-                    let continuation = SessionContinuation {
-                        instance,
-                        attachment,
-                        lifetime: Some(lifetime),
-                        after: After::Delivered { chain },
-                    };
-                    self.reject_owned_session(room, error, continuation, reply);
-                    return;
-                }
-            }
-            if attachment != self.delivery_epoch
-                || !self
-                    .channels
-                    .get(&room)
-                    .is_some_and(|current| Arc::ptr_eq(current, &instance))
-            {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Outcome::Failed(Fault::ChannelNotOpen));
-                }
-                return;
-            }
-            let posted_as = (
-                room,
-                release.member,
-                crate::governance::membership::skdm_ref(&release.skdm),
-            );
-            if self.packages_posted.contains(&posted_as) {
-                let continuation = SessionContinuation {
-                    instance,
-                    attachment,
-                    lifetime: Some(lifetime),
-                    after: After::Delivered { chain },
-                };
-                self.continue_owned_session(
-                    room,
-                    SessionWrite::Delivered {
-                        member: release.member,
-                        generation: release.generation,
-                    },
-                    continuation,
-                    reply,
-                )
-                .await;
-                return;
-            }
-            // Native package work remains with the exact policy/lifecycle owner. Its
-            // continuation checks authority again before any irreversible publication.
-            let selected = self.select_owned_key_package(&room, release.member).await;
-            let Some(selected) = selected else {
-                chain.retry_owed.insert(release.member);
-                continue;
-            };
-            let continuation = SessionContinuation {
-                instance,
-                attachment,
-                lifetime: Some(lifetime),
-                after: After::SealPackage {
-                    posted_as,
-                    member: release.member,
-                    generation: release.generation,
-                    chain,
-                },
-            };
-            self.continue_owned_session_work(
-                room,
-                maintenance_save::Work::Packages(
-                    selected.into_work(release.member, Box::new(release.skdm)),
-                ),
-                continuation,
-                reply,
-            )
-            .await;
-            return;
-        }
-        if !chain.retry_owed.is_empty() {
-            self.park_session_release(
-                room,
-                (instance, attachment, lifetime),
-                chain.ensure,
-                chain.guard,
-                chain.retry_owed,
-                reply,
-            );
-            return;
-        }
-        // Every sent package's delivery mark is now durable. Revisit the real Drive state
-        // under the same lease; only that worker can author KEY_CHANGED when nothing is owed.
-        let ensure = chain.ensure;
-        let continuation = SessionContinuation {
-            instance,
-            attachment,
-            lifetime: Some(lifetime),
-            after: After::Drive {
-                ensure,
-                guard: chain.guard,
-            },
-        };
-        self.continue_owned_session(room, SessionWrite::Drive { ensure }, continuation, reply)
-            .await;
     }
 }
 

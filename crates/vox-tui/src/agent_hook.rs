@@ -1351,6 +1351,7 @@ pub(crate) fn note_held(paths: &Paths, room: &str, session: &str, resource: &str
 fn lost_claims(
     snap: &crate::coord::Snapshot,
     session: &str,
+    source: &str,
     prev: &std::collections::BTreeSet<String>,
     now: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
@@ -1360,7 +1361,11 @@ fn lost_claims(
             .iter()
             .filter(|p| {
                 p.author == snap.me
-                    && p.envelope.from == session
+                    && vox_core::node::public_participant::matches_own(
+                        session,
+                        source,
+                        &p.envelope.from,
+                    )
                     && p.envelope.data.get("resource").and_then(|v| v.as_str()) == Some(resource)
                     && claim::is_claim_protocol(&p.envelope)
             })
@@ -1445,10 +1450,16 @@ fn lost_claims(
 
 /// Whether `row` is this very session's own message: the same author fingerprint
 /// **and** the same session.
-fn is_own(row: &vox_core::node::api::MessageRow, me: Option<Digest32>, session: &str) -> bool {
+fn is_own(
+    row: &vox_core::node::api::MessageRow,
+    me: Option<Digest32>,
+    session: &str,
+    source: &str,
+) -> bool {
     me == Some(row.author)
-        && vox_agentcomms::envelope::Envelope::parse(&row.text)
-            .is_ok_and(|e| !e.from.is_empty() && e.from == session)
+        && vox_agentcomms::envelope::Envelope::parse(&row.text).is_ok_and(|e| {
+            vox_core::node::public_participant::matches_own(session, source, &e.from)
+        })
 }
 
 /// The most messages one turn injects. Past this the rest wait for the next turn,
@@ -1923,15 +1934,17 @@ fn thread_participant(
     row: &vox_core::node::api::MessageRow,
     me: Option<Digest32>,
     session: &str,
+    source: &str,
 ) -> bool {
     if row.owed {
         return false;
     }
     let env = vox_agentcomms::envelope::Envelope::parse(&row.text).ok();
     (me == Some(row.author)
-        && env
-            .as_ref()
-            .is_none_or(|e| e.from.is_empty() || e.from == session))
+        && env.as_ref().is_none_or(|e| {
+            e.from.is_empty()
+                || vox_core::node::public_participant::matches_own(session, source, &e.from)
+        }))
         || me.is_some_and(|fp| {
             env.as_ref()
                 .is_some_and(|e| e.is_addressed_to_session(&b32_encode(&fp), session))
@@ -4964,6 +4977,11 @@ async fn read_room(
 ) -> Result<RoomDrain, AppError> {
     let room_key = b32_encode(&channel_id);
     let label: String = room_key.chars().take(12).collect();
+    // Reading private activity never creates or refreshes public participation.
+    let public_handle =
+        vox_core::node::public_participant::existing(paths, &channel_id, &input.session_id)
+            .map_err(AppError::Usage)?
+            .unwrap_or_default();
 
     let ahead = delivered_ahead(paths, &room_key, &input.session_id)?;
     let mut since = None;
@@ -5078,7 +5096,7 @@ async fn read_room(
         &input.session_id,
         since,
         rows.iter()
-            .filter(|r| !is_own(r, me, &input.session_id) && !is_plumbing(r))
+            .filter(|r| !is_own(r, me, &public_handle, &input.session_id) && !is_plumbing(r))
             .map(|r| r.entry_hash)
             .collect(),
     )
@@ -5095,7 +5113,7 @@ async fn read_room(
     let mut fresh = Vec::new();
     for r in &rows {
         if !r.owed
-            && !is_own(r, me, &input.session_id)
+            && !is_own(r, me, &public_handle, &input.session_id)
             && !is_plumbing(r)
             && !ahead.contains(&r.entry_hash)?
         {
@@ -5107,18 +5125,7 @@ async fn read_room(
     // session that cannot claim work should learn why before it tries, not from an
     // exit status in the middle of a task.
     let (snap, refused) = match crate::coord::snapshot(client, channel_id).await {
-        Ok(mut snap) => {
-            // **A session announces the vox it runs now** (#994): one whose last announcement
-            // here carries another version, after an update, says the current one this turn,
-            // so the room's version table converges without a claim from it.
-            if snap.announced_before(&input.session_id) && !snap.announced(&input.session_id) {
-                if let Ok(fresh) =
-                    crate::coord::announce(paths, client, channel_id, &input.session_id, &snap)
-                        .await
-                {
-                    snap = fresh;
-                }
-            }
+        Ok(snap) => {
             let refused = snap
                 .table
                 .refused()
@@ -5153,13 +5160,18 @@ async fn read_room(
     };
     let looked_up = found.is_some();
     let targets = found.unwrap_or_default();
-    let asked = crate::wake::asked(targets.iter().chain(rows.iter()), me, &input.session_id);
+    let asked = crate::wake::asked(
+        targets.iter().chain(rows.iter()),
+        me,
+        &public_handle,
+        &input.session_id,
+    );
     let owed = |r: &vox_core::node::api::MessageRow| {
         vox_agentcomms::envelope::Envelope::parse(&r.text).is_ok_and(|e| {
             // Owed first: what this session's wake announced (ADR-029 TA-3, #548).
             me_fp
                 .as_deref()
-                .is_some_and(|fp| crate::wake::wakes(&e, fp, &input.session_id))
+                .is_some_and(|fp| crate::wake::wakes(&e, fp, &public_handle))
                 || crate::wake::is_reply(&e, &asked)
         })
     };
@@ -5187,12 +5199,16 @@ async fn read_room(
                 .iter()
                 .filter(|(_, st)| {
                     matches!(st, vox_agentcomms::claim::State::Held { owner, .. }
-                        if owner.author == snap.me && owner.session == input.session_id)
+                        if owner.author == snap.me
+                            && vox_core::node::public_participant::matches_own(&public_handle, &input.session_id, &owner.session))
                 })
                 .map(|(r, _)| r.clone())
                 .collect();
             let prev = load_held(paths, &room_key, &input.session_id);
-            (lost_claims(snap, &input.session_id, &prev, &now), Some(now))
+            (
+                lost_claims(snap, &public_handle, &input.session_id, &prev, &now),
+                Some(now),
+            )
         }
         None => (Vec::new(), None),
     };
@@ -5211,7 +5227,7 @@ async fn read_room(
         if root_rows
             .iter()
             .filter(|r| r.entry_hash == root)
-            .any(|r| thread_participant(r, me, &input.session_id))
+            .any(|r| thread_participant(r, me, &public_handle, &input.session_id))
         {
             threads.insert(root);
             continue;
@@ -5235,7 +5251,7 @@ async fn read_room(
             };
             if history
                 .iter()
-                .any(|r| thread_participant(r, me, &input.session_id))
+                .any(|r| thread_participant(r, me, &public_handle, &input.session_id))
             {
                 threads.insert(root);
                 break;
@@ -5259,11 +5275,11 @@ async fn read_room(
         threads,
         me_fp: me_fp.clone(),
         me,
-        session: input.session_id.clone(),
+        session: public_handle.clone(),
         posted: targets
             .iter()
             .chain(rows.iter())
-            .filter(|r| is_own(r, me, &input.session_id))
+            .filter(|r| is_own(r, me, &public_handle, &input.session_id))
             .map(|r| r.entry_hash)
             .collect(),
         handed_off: snap.as_ref().map_or_else(Default::default, |s| {
@@ -5273,7 +5289,11 @@ async fn read_room(
                     p.author == s.me
                         && p.envelope.kind == vox_agentcomms::claim::HANDOFF
                         && !p.envelope.from.is_empty()
-                        && p.envelope.from == input.session_id
+                        && vox_core::node::public_participant::matches_own(
+                            &public_handle,
+                            &input.session_id,
+                            &p.envelope.from,
+                        )
                 })
                 .filter_map(|p| p.envelope.data.get("resource")?.as_str().map(str::to_owned))
                 .collect()

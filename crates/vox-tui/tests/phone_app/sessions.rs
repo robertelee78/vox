@@ -50,6 +50,48 @@
 //!     together than the screen, Ended (pinned beside the tab row with Open Sessions) is within
 //!     the window, not scrolled past it. Read once the fifth tab is shown: tabs and menu are laid
 //!     out in one render.
+//! 13. **A pending recovery of older Session history can be cancelled, and a late poll does not
+//!     undo it**: run after claim 3's Approve has reached its hook, at the Session's opening
+//!     (Earlier entries back to it), with the author's daemon stopped (SIGSTOP, continued
+//!     however the leg ends), Recover older Session history from author shows a status saying
+//!     preparing, then pending, with Cancel saved activity recovery shown and enabled once it
+//!     says pending (a preparing status has no saved request yet); Cancel says
+//!     cancelled. The author then goes on and gives the Session a new prompt through its real
+//!     hook; once the app shows that prompt (Latest entries, as a person taps it), the status
+//!     still says cancelled and neither Resume nor Cancel is offered. One user outcome: a Cancel
+//!     that is live while the recovery is pending, and a cancelled status that remains after the
+//!     author returns and a new prompt arrives. Not a claim that every late-poll ordering was
+//!     staged (the stopped author holds the network request, not the local status read), nor that
+//!     the request was bound to the Session's first entry.
+//!     Not measured when the stopped author's request never reaches pending (the
+//!     staging, quoted): CANNOT MEASURE.
+//! 14. **A middle Session the phone missed is recovered from the newest Current one**: run last,
+//!     after every request above was answered (none is left waiting). The phone holds the
+//!     author's Session A (open, its tab shown) and Session B (ended, in Ended). The phone is
+//!     locked, so its node stops and the daemon shows it gone; the author, through the real hook,
+//!     then opens and ends Session C and opens Session D (its Current one); the phone is
+//!     unlocked and the daemon shows it connected again. Staging qualifies, as apparatus and
+//!     never as the verdict: the author's own `vox room sessions` lists C ended and D open and
+//!     its raw C holds the original prompt; the phone shows D's tab and D's prompt and A's tab,
+//!     and its Ended lists B (held) and not C: a C the phone already lists is APPARATUS (the
+//!     input is unsuitable), not a pass. Then, on D's screen, a person taps Recover older Session
+//!     history from author (the app asks the author for what precedes D's first entry, naming
+//!     that entry, not the author's oldest record the phone holds); the status is followed to
+//!     complete (More, Paused and Unavailable are resumed once as a person does). One user
+//!     outcome: Session C, never listed before, is listed in Ended and, opened from it, shows
+//!     the author's exact original entry (the one tiny unsplit user entry its own raw read
+//!     prints: entry hash, author, Session, body, qualified as apparatus; the app's row
+//!     `entry-line-<hash>` and the prompt it reads; the app shows no author or time on the row)
+//!     with no prompt field. Page Complete is not publication, and E's
+//!     arrival is not either: after Complete the author opens and ends one more Session, E (new
+//!     private Session activity), and C's absence is judged only from two Ended reads
+//!     running that each list E and show no catching-up or refusal sentence under the tab row
+//!     (the app's rendering of the node's `provisional`, which covers an unpublished fold, one
+//!     behind the public revision or `private_generation`, dirty metadata and a running upgrade).
+//!     A list that lacks E, or says it is catching up, is only waited on (CANNOT MEASURE at the
+//!     bound). Gap: the sentence is one flag for the open and ended pages and refusals, read
+//!     around the menu, not in one render with its items. The author's grants, the room and the
+//!     clock are untouched.
 //!
 //! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. Session A's tab
 //! not shown in staging is CANNOT MEASURE, and its message quotes what a person could read then:
@@ -85,7 +127,11 @@
 //! (6) a prompt beginning with "/" is sent without it; (7) Interrupt sends nothing but a prompt;
 //! (8) a refusal is said as taken; (9) Ended lists no Session; (10) Details opened shows nothing;
 //! (11) a request's controls only while the newest page is followed; (12) the menus back among
-//! the scrolling tabs.
+//! the scrolling tabs; (13) Cancel not superseding the old status poll (`historyObservation` kept
+//! by Cancel), or Cancel disabled while polling (not yet run); (14) the app's Recover omitting
+//! both Before and author in its `roomHistoryDemand` call (peer kept), so the node takes the
+//! old default, the author's oldest record: the page completes before A and C is not listed in
+//! Ended (not yet run).
 
 use std::io::Write as _;
 use std::path::Path;
@@ -103,8 +149,22 @@ const REPLIES: usize = 140;
 const SESSION: &str = "a17e5e55-0000-4aaa-8bbb-5e55fe55a17e";
 /// Session B, of the stand-in.
 const TYPED_INTO: &str = "b0b0b0b0-0000-4aaa-8bbb-5e55fe55b0b0";
+/// Claim 14's Session C: the author's, opened and ended while the phone's node is stopped.
+const MIDDLE: &str = "ca7e0001-0000-4aaa-8bbb-5e55fe55ca7e";
+/// Session C's prompt, as the hook is given it.
+const MIDDLE_PROMPT: &str = "Draft the middle migration plan.";
+/// Claim 14's Session D: the author's Current one, opened after C ended, still while stopped.
+const CURRENT: &str = "ca7e0002-0000-4aaa-8bbb-5e55fe55ca7e";
+/// Session D's prompt.
+const CURRENT_PROMPT: &str = "Review the newest migration plan.";
+/// Claim 14's Session E: opened and ended by the author after the recovery's page completed.
+const BARRIER: &str = "ca7e0003-0000-4aaa-8bbb-5e55fe55ca7e";
+/// Session E's prompt.
+const BARRIER_PROMPT: &str = "Close out the migration.";
 /// The person's name for the daemon's node (the chat leg's).
 const ALIAS: &str = "studio";
+/// The author's new prompt, after the recovery was cancelled (claim 13's causal barrier).
+const FRESH: &str = "Now write the release notes.";
 /// More Sessions of the daemon's node, opened for claim 12's tabs.
 const MORE: [&str; 4] = [
     "c0de0001-0000-4aaa-8bbb-5e55fe55c0de",
@@ -112,6 +172,57 @@ const MORE: [&str; 4] = [
     "c0de0003-0000-4aaa-8bbb-5e55fe55c0de",
     "c0de0004-0000-4aaa-8bbb-5e55fe55c0de",
 ];
+
+/// A process stopped with SIGSTOP, continued when this drops: however the leg ends, the author's
+/// daemon is never left stopped.
+struct Frozen(u32);
+
+impl Frozen {
+    fn stop(pid: u32) -> Self {
+        let sent = std::process::Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(sent.success(), "APPARATUS: kill -STOP {pid} failed: {sent}");
+        Self(pid)
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+
+/// The phase a history status label (`"pending: detail"`) opens with.
+fn phase_of(label: &str) -> &str {
+    label.split(':').next().unwrap_or_default()
+}
+
+/// `text` shown on the Session's newest page, as a person reads it: Latest entries is tapped when
+/// it is offered (an older page is held). Not shown within [`TIMEOUT`] is CANNOT MEASURE.
+fn until_on_newest(app: &mut PhoneApp, text: &str, step: &str) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        if app.ask(serde_json::json!({ "do": "labeled", "text": text, "within": 0 }))["ok"] == true
+        {
+            return;
+        }
+        if app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }))["ok"]
+            == true
+        {
+            app.tap("session-latest", &format!("{step} Latest entries"));
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE ({step}): the app never showed {text:?} within {}s",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
 
 /// The leg. `app` shows Rooms, and is left there; `joined` is the chat leg's room; `phone_fp` is
 /// the phone's node; `dir` holds the stand-in's files and the scratch tmux server's socket.
@@ -400,6 +511,7 @@ pub fn a_person_steers_a_session_from_the_phone(
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+
     // Back to the newest page, where the requests are.
     let latest = app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }));
     if latest["ok"] == true {
@@ -416,6 +528,123 @@ pub fn a_person_steers_a_session_from_the_phone(
          it was taken: the app said {approved:?}; the hook gave {given}"
     );
     took("toolu_T", "", false);
+
+    // (13) Recover older Session history from the author, left pending while the author's daemon
+    // is stopped, then cancelled; the author goes on, and a new prompt of its own, shown, is the
+    // barrier after which a late poll would have shown itself. After (3), so the author's new
+    // prompt is not given while its request still waits: back at the Session's opening by
+    // Earlier entries (the pages already held).
+    {
+        const OUTCOME: &str = "session-history-outcome";
+        let reached = pages_back(app, REPLIES + 8);
+        assert!(
+            reached == "session-beginning",
+            "CANNOT MEASURE (13) (staging: back at the Session's opening): Earlier entries came \
+             to {reached}, not session-beginning"
+        );
+        let frozen = Frozen::stop(joined.process.0.lock().unwrap().id());
+        app.tap(
+            "session-history-recover",
+            "(13) Recover older Session history",
+        );
+        // Preparing has no saved request yet, so no Cancel is owed; Cancel is owed once the
+        // status says pending. A status that goes on to anything else, or never reaches pending,
+        // is staging not achieved.
+        let until = Instant::now() + TIMEOUT;
+        let held = loop {
+            let label = app.see(OUTCOME, "(13) the recovery's status");
+            if phase_of(&label) == "pending" {
+                break label;
+            }
+            if phase_of(&label) != "preparing" || Instant::now() >= until {
+                panic!(
+                    "CANNOT MEASURE (13) (staging: the stopped author's request is not left \
+                     pending): the status reads {label:?}; the app's failure line: {}",
+                    app.ask(
+                        serde_json::json!({ "do": "find", "id": "session-history-failure",
+                        "within": 0 })
+                    )["label"]
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        let cancel = app.ask(
+            serde_json::json!({ "do": "find", "id": "session-history-cancel",
+            "within": 0 }),
+        );
+        if cancel["ok"] != true || cancel["enabled"] != true {
+            let now = app.see(OUTCOME, "(13) the recovery's status again");
+            assert!(
+                phase_of(&now) != "pending",
+                "PRODUCT (13): while the recovery is {now:?}, Cancel saved activity recovery is \
+                 {}: {cancel}",
+                if cancel["ok"] == true {
+                    "shown but disabled"
+                } else {
+                    "not shown"
+                }
+            );
+            panic!(
+                "CANNOT MEASURE (13): the recovery's status went from {held:?} to {now:?} before \
+                 Cancel was read; Cancel read {cancel}"
+            );
+        }
+        app.tap(
+            "session-history-cancel",
+            "(13) Cancel saved activity recovery",
+        );
+        let said = until_shown(app, OUTCOME, "cancelled");
+        if !said.starts_with("cancelled:") {
+            assert!(
+                ["preparing", "pending"].contains(&phase_of(&said)),
+                "PRODUCT (13): Cancel on a {held:?} recovery says {said:?}, not cancelled"
+            );
+            panic!(
+                "CANNOT MEASURE (13): the app, running, still said {said:?} {}s after Cancel \
+                 was tapped",
+                TIMEOUT.as_secs()
+            );
+        }
+        eprintln!("(13) Cancel on {held:?}: the app said {said:?}");
+        // The author goes on; its own new prompt, shown on the Session's newest page, is what the
+        // phone's earlier poll had to be heard before.
+        drop(frozen);
+        hook("UserPromptSubmit", serde_json::json!({ "prompt": FRESH }));
+        until_on_newest(app, FRESH, "(13) the author's new prompt");
+        let status = app.ask(serde_json::json!({ "do": "find", "id": OUTCOME, "within": 0 }));
+        let gone = |app: &mut PhoneApp, id: &str| {
+            app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }))["ok"] != true
+        };
+        let (no_resume, no_cancel, no_failure) = (
+            gone(app, "session-history-resume"),
+            gone(app, "session-history-cancel"),
+            gone(app, "session-history-failure"),
+        );
+        eprintln!(
+            "(13) with the author's new prompt shown: status {}; Resume offered: {}; Cancel \
+             offered: {}; failure shown: {}",
+            status["label"], !no_resume, !no_cancel, !no_failure
+        );
+        assert!(
+            status["ok"] == true
+                && status["label"]
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("cancelled:"))
+                && no_resume
+                && no_cancel
+                && no_failure,
+            "PRODUCT (13): after Cancel, and the author's new prompt shown, the recovery's status \
+             must still say cancelled with no Resume, Cancel or failure offered: it says {} \
+             (Resume gone: {no_resume}, Cancel gone: {no_cancel}, no failure: {no_failure})",
+            status["label"]
+        );
+        // On the newest page again, where the next request is.
+        let latest =
+            app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }));
+        if latest["ok"] == true {
+            app.tap("session-latest", "(13) Latest entries");
+        }
+    }
 
     // (4) Reject, with the reason typed.
     let waiting = request(
@@ -643,11 +872,568 @@ pub fn a_person_steers_a_session_from_the_phone(
         prompt["ok"],
         field["ok"]
     );
-    // Back to Rooms, where H-33's leg starts.
+    // Back to Rooms, where claim 14's leg starts.
     app.act("back");
     app.see("composer-field", "back in the room");
     app.act("back");
     settled(app, "composer-field", "back in Rooms");
+
+    // (14) A middle Session missed while the phone's node was stopped, recovered from the
+    // newest Current one. Every request above was answered; it ends on Rooms, where H-33's leg
+    // starts.
+    recovers_a_missed_middle_session(app, d, room, &full, phone_fp, &joined.daemon_fp, &work);
+}
+
+/// What the Ended menu listed in one read: every element on the screen while it was open, as
+/// (identifier, label), and whether the tab row's sentence (catching up, or a refusal) was shown.
+struct EndedRead {
+    shown: Vec<(String, String)>,
+    said: bool,
+}
+
+impl EndedRead {
+    /// Whether the menu lists the Session whose id begins `short`: its item, by identifier or, if
+    /// the menu gives its items none, by the label of an element with no identifier. An open
+    /// Session's tab is no item: it has an identifier of its own.
+    fn lists(&self, short: &str) -> bool {
+        let item = format!("session-ended-{short}");
+        let words = format!("{ALIAS} · {short}");
+        self.shown
+            .iter()
+            .any(|(id, label)| *id == item || (id.is_empty() && *label == words))
+    }
+
+    /// Every Ended item read, for a message.
+    fn items(&self) -> Vec<&str> {
+        let words = format!("{ALIAS} · ");
+        self.shown
+            .iter()
+            .filter(|(id, label)| {
+                id.starts_with("session-ended-") || (id.is_empty() && label.starts_with(&words))
+            })
+            .map(|(id, label)| {
+                if id.is_empty() {
+                    label.as_str()
+                } else {
+                    id.as_str()
+                }
+            })
+            .collect()
+    }
+}
+
+/// Open Ended, read what the screen then shows, and choose Session B (held, ended before the
+/// phone stopped), which closes the menu with Session B on the screen. Ended not shown, or B not
+/// listed in it, within [`TIMEOUT`] is CANNOT MEASURE: B is what says the list was read after the
+/// phone's node opened again.
+fn ended_now(app: &mut PhoneApp, step: &str) -> EndedRead {
+    // The tab row's sentence (`SessionTabs.catching`: the node's `provisional`, or members still
+    // refreshing, for the page) is read before the menu opens, with the menu's own read, and after
+    // it closes; any of the three counts. The page the Ended menu lists and the sentence come
+    // from one `read()` of the app, so reads around it that agree are one page's.
+    let said_before = app
+        .ask(serde_json::json!({ "do": "find", "id": "session-tabs-said", "within": 0 }))["ok"]
+        == true;
+    app.tap("sessions-ended", step);
+    let b = &TYPED_INTO[..8];
+    let item = format!("session-ended-{b}");
+    let words = format!("{ALIAS} · {b}");
+    let (anchor, _) = app.first(&[item.as_str(), words.as_str()], step);
+    let labels = app.ask(serde_json::json!({ "do": "labels" }));
+    assert!(
+        labels["ok"] == true,
+        "CANNOT MEASURE ({step}): the driver could not read the screen's labels with Ended open: \
+         {labels}"
+    );
+    let shown: Vec<(String, String)> = labels["shown"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap_or_default().to_owned(),
+                e["label"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    app.tap(&anchor, step);
+    let said = said_before
+        || shown.iter().any(|(id, _)| id == "session-tabs-said")
+        || app.ask(serde_json::json!({ "do": "find", "id": "session-tabs-said", "within": 0 }))
+            ["ok"]
+            == true;
+    EndedRead { shown, said }
+}
+
+/// Open Ended and choose the Session whose id begins `short`.
+fn open_from_ended(app: &mut PhoneApp, short: &str, step: &str) {
+    app.tap("sessions-ended", step);
+    let item = format!("session-ended-{short}");
+    let words = format!("{ALIAS} · {short}");
+    let (found, _) = app.first(&[item.as_str(), words.as_str()], step);
+    app.tap(&found, step);
+}
+
+/// The author's own `vox room sessions --json` lists `session` with `open` as given. Not within
+/// [`TIMEOUT`] is APPARATUS: the staging by the real hook was not achieved.
+fn author_lists(d: &super::Daemon, room: &str, session: &str, open: bool) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let said = match bounded(
+            d,
+            &["room", "sessions", room, "--json", "--node", "default"],
+        ) {
+            Ok((status, out, err)) => {
+                if status.success()
+                    && out
+                        .lines()
+                        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                        .any(|row| row["id"] == session && row["open"] == open)
+                {
+                    return;
+                }
+                format!("({status}) {} {}", out.trim(), err.trim())
+            }
+            Err(e) => e,
+        };
+        assert!(
+            Instant::now() < until,
+            "APPARATUS (14) (staging): the author's `vox room sessions` never listed {session} \
+             with open={open} within {}s; it last said {said}",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// One original entry as the author's own `vox room session --raw --json` prints it.
+struct Original {
+    entry: String,
+    author: String,
+    created_millis: u64,
+    session: String,
+    body: serde_json::Value,
+}
+
+/// The author's own raw read of `session`: one tiny, unsplit original, with exactly one user entry
+/// whose parsed body is `{"kind":"user","text":prompt}` by `author`, nothing older left unshown.
+/// Its entry hash, author, time, Session and body are what the app is then held to. Anything else,
+/// within [`TIMEOUT`] or at once when the read is whole and wrong, is APPARATUS.
+fn author_original(
+    d: &super::Daemon,
+    room: &str,
+    session: &str,
+    prompt: &str,
+    author: &str,
+) -> Original {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        let said = match bounded(
+            d,
+            &[
+                "room", "session", room, session, "--raw", "--json", "--node", "default",
+            ],
+        ) {
+            Ok((status, out, err)) if status.success() => {
+                let rows: Vec<serde_json::Value> = out
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| {
+                        serde_json::from_str(l).unwrap_or_else(|e| {
+                            panic!("APPARATUS (14): a raw row of {session} is no JSON ({e}): {l}")
+                        })
+                    })
+                    .collect();
+                let hidden = err
+                    .lines()
+                    .find(|l| l.contains("older raw records not shown"))
+                    .and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let users: Vec<(&serde_json::Value, serde_json::Value)> = rows
+                    .iter()
+                    .filter_map(|r| {
+                        let body: serde_json::Value =
+                            serde_json::from_str(r["body"].as_str()?).ok()?;
+                        (body["kind"] == "user").then_some((r, body))
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    assert!(
+                        hidden == 0 && rows.len() <= 16 && users.len() == 1,
+                        "APPARATUS (14) (staging): the author's raw {session} is not one tiny                          original with a single user entry ({} rows, {hidden} older not shown,                          {} user entries): {out}",
+                        rows.len(),
+                        users.len()
+                    );
+                    let (row, body) = &users[0];
+                    let text = body["text"].as_str().unwrap_or_default();
+                    let whole = row["entry"].as_str().is_some_and(|e| e.len() == 52)
+                        && row["author"] == author
+                        && row["session"] == session
+                        && row["created_millis"].is_u64()
+                        && text == prompt
+                        && row["body"].as_str().is_some_and(|b| b.len() < 1024);
+                    assert!(
+                        whole,
+                        "APPARATUS (14) (staging): the author's one raw user entry of {session}                          is not the original {prompt:?} by {author}, whole and tiny: {row}"
+                    );
+                    return Original {
+                        entry: row["entry"].as_str().unwrap_or_default().to_owned(),
+                        author: row["author"].as_str().unwrap_or_default().to_owned(),
+                        created_millis: row["created_millis"].as_u64().unwrap_or_default(),
+                        session: row["session"].as_str().unwrap_or_default().to_owned(),
+                        body: body.clone(),
+                    };
+                }
+                format!("({status}) no rows yet {}", err.trim())
+            }
+            Ok((status, out, err)) => format!("({status}) {} {}", out.trim(), err.trim()),
+            Err(e) => e,
+        };
+        assert!(
+            Instant::now() < until,
+            "APPARATUS (14) (staging): the author's raw read of {session} never held its \
+             original entry within {}s; it last said {said}",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// (14) The leg's last claim; see the module's. `app` shows Rooms, and is left there.
+fn recovers_a_missed_middle_session(
+    app: &mut PhoneApp,
+    d: &super::Daemon,
+    room: &str,
+    full: &str,
+    phone_fp: &str,
+    author_fp: &str,
+    work: &Path,
+) {
+    const OUTCOME: &str = "session-history-outcome";
+    let (middle, current, barrier) = (&MIDDLE[..8], &CURRENT[..8], &BARRIER[..8]);
+    let tab_a = format!("session-tab-{}", &SESSION[..8]);
+    let tab_current = format!("session-tab-{current}");
+    let tab_barrier = format!("session-tab-{barrier}");
+    let hook = |session: &str, event: &str, extra: serde_json::Value| {
+        hook_done(d, "default", room, work, session, event, extra)
+    };
+    for id in [MIDDLE, CURRENT, BARRIER] {
+        std::fs::write(work.join(format!("{id}.jsonl")), "").expect("APPARATUS: a transcript");
+    }
+
+    // The phone's node stops, as it does when the phone locks (H-24's lock leg); the daemon
+    // shows it gone before the author does anything.
+    app.act("lock");
+    d.until_connected(phone_fp, false, "(14) the phone locked");
+    // The author's real hook: C opens and ends, then D, its Current Session, opens.
+    hook(
+        MIDDLE,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": MIDDLE_PROMPT }),
+    );
+    hook(
+        MIDDLE,
+        "SessionEnd",
+        serde_json::json!({ "reason": "prompt_input_exit" }),
+    );
+    hook(
+        CURRENT,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": CURRENT_PROMPT }),
+    );
+    // Apparatus only: the author's own CLI says C ended with its original prompt, D open.
+    author_lists(d, room, MIDDLE, false);
+    let original = author_original(d, room, MIDDLE, MIDDLE_PROMPT, author_fp);
+    author_lists(d, room, CURRENT, true);
+    app.act("unlock");
+    let row = format!("room-{full}");
+    let (back, said) = app.first(
+        &[row.as_str(), "unlock-passphrase"],
+        "(14) after the unlock",
+    );
+    assert!(
+        back == row,
+        "CANNOT MEASURE (14) (staging): unlocked, the app did not show Rooms with the room's row; \
+         it shows {back} ({said:?})"
+    );
+    d.until_connected(phone_fp, true, "(14) the phone unlocked");
+
+    // D's tab, then D's prompt, are what the phone holds of the author's Current Session.
+    app.tap(&row, "(14) the room");
+    app.see("composer-field", "(14) the room");
+    let shown = app.ask(serde_json::json!({ "do": "find", "id": tab_current,
+        "within": TIMEOUT.as_secs_f64() }));
+    if shown["ok"] != true {
+        assert!(
+            shown["state"] != 1,
+            "PRODUCT (14) (staging: Session D's tab): the app ended while the proof waited for it"
+        );
+        panic!(
+            "CANNOT MEASURE (14) (staging: Session D's tab): the app, running, did not show \
+             Session D's tab within {}s. {}",
+            TIMEOUT.as_secs(),
+            what_was_said(app, d, "default", room, full, phone_fp, &tab_current)
+        );
+    }
+    app.tap(&tab_current, "(14) Session D's tab");
+    let held = app.ask(serde_json::json!({ "do": "labeled", "text": CURRENT_PROMPT,
+        "within": TIMEOUT.as_secs_f64() }));
+    assert!(
+        held["ok"] == true,
+        "CANNOT MEASURE (14) (staging): the phone never showed Session D's prompt; its screen: {}",
+        held["screen"]
+    );
+    // The held prefix, as the app shows it: Session A's tab, and Session B in Ended; and the
+    // missed one not there. A C the phone already lists is an unsuitable input, not a pass.
+    app.see(&tab_a, "(14) Session A's tab, held");
+    // C's absence counts only from the node's settled listing: two Ended reads running that show
+    // no catching-up or refusal sentence (`provisional` false), with B held and D's tab and
+    // prompt readable. A C listed in any read, settled or not, is an unsuitable input.
+    let until = Instant::now() + TIMEOUT;
+    let mut settled_reads = 0;
+    let before = loop {
+        let read = ended_now(app, "(14) Ended before the recovery");
+        assert!(
+            !read.lists(middle),
+            "APPARATUS (14) (staging: Session C unknown to the phone): the phone's Ended already \
+             lists Session C before Recover older Session history was tapped, so the input is \
+             unsuitable (C arrived by itself); it lists {:?} (sentence shown: {})",
+            read.items(),
+            read.said
+        );
+        app.see(&tab_current, "(14) Session D's tab, current");
+        settled_reads = if read.said { 0 } else { settled_reads + 1 };
+        if settled_reads == 2 {
+            break read;
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (14) (staging): the phone's Ended did not come to two settled reads \
+             without a catching-up or refusal sentence within {}s, so Session C's absence is not \
+             established; it lists {:?} (sentence shown: {})",
+            TIMEOUT.as_secs(),
+            read.items(),
+            read.said
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    eprintln!(
+        "(14) before the recovery the phone's settled Ended lists {:?}: Session B, held, and not Session C",
+        before.items()
+    );
+
+    // On D's screen: Recover older Session history from the author.
+    app.tap(&tab_current, "(14) Session D's tab again");
+    let held = app.ask(serde_json::json!({ "do": "labeled", "text": CURRENT_PROMPT,
+        "within": TIMEOUT.as_secs_f64() }));
+    assert!(
+        held["ok"] == true,
+        "CANNOT MEASURE (14) (staging): Session D's prompt was not shown again; its screen: {}",
+        held["screen"]
+    );
+    let recover = app.ask(
+        serde_json::json!({ "do": "find", "id": "session-history-recover",
+        "within": TIMEOUT.as_secs_f64() }),
+    );
+    assert!(
+        recover["ok"] == true,
+        "CANNOT MEASURE (14) (staging): Session D, its prompt shown, offers no Recover older \
+         Session history from author; note: {}; catching up: {}; its screen: {}",
+        app.ask(serde_json::json!({ "do": "find", "id": "session-note", "within": 0 }))["label"],
+        app.ask(serde_json::json!({ "do": "find", "id": "session-catching-up", "within": 0 }))
+            ["ok"],
+        recover["screen"]
+    );
+    app.tap(
+        "session-history-recover",
+        "(14) Recover older Session history from the author",
+    );
+    let mut last = String::new();
+    let mut tapped_on = String::new();
+    let (mut more, mut paused, mut progressed) = (0, false, false);
+    let mut until = Instant::now() + TIMEOUT;
+    let complete = loop {
+        let label = app.see(OUTCOME, "(14) the recovery's status");
+        if label != last {
+            last.clone_from(&label);
+            until = Instant::now() + TIMEOUT;
+        }
+        let phase = phase_of(&label).to_owned();
+        match phase.as_str() {
+            "complete" => break label,
+            "preparing" | "pending" => progressed |= !tapped_on.is_empty(),
+            "more" | "paused" | "unavailable" if label != tapped_on => {
+                if phase == "more" {
+                    more += 1;
+                    assert!(
+                        more <= 16,
+                        "CANNOT MEASURE (14): sixteen Resumes of More and the page is still not \
+                         complete: {label:?}"
+                    );
+                } else {
+                    assert!(
+                        !paused,
+                        "PRODUCT (14): the recovery from the author, whose daemon is running and \
+                         connected, says {label:?} again after a person's Resume"
+                    );
+                    paused = true;
+                }
+                tapped_on.clone_from(&label);
+                progressed = false;
+                app.tap(
+                    "session-history-resume",
+                    "(14) Resume saved activity recovery",
+                );
+            }
+            // The Resume's effect is awaited; a recovery that ran again after it and says
+            // paused or unavailable once more is the product's word, not silence.
+            "more" | "paused" | "unavailable" => {
+                if progressed && phase == "more" {
+                    tapped_on.clear();
+                }
+                assert!(
+                    !(progressed && phase != "more" && paused),
+                    "PRODUCT (14): the recovery from the author says {label:?} after Resume"
+                );
+            }
+            _ => panic!(
+                "CANNOT MEASURE (14): the recovery's status says {label:?}, which the leg does not \
+                 follow"
+            ),
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (14): the recovery's status stayed {label:?} for {}s with the app \
+             and the author running",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    eprintln!("(14) the recovery from the author: {complete:?}");
+
+    // Page Complete is not publication. Source basis: the scoped page's records are queued as
+    // original `SegmentKind::PrivateSession` writes and `private_index::put` in ONE batch, then
+    // committed (`pending_upgrade.rs` 2326-2347; the contract, `private_index.rs` 1263-1265), and
+    // `private_index.rs` 1347 bumps `private_generation` for candidate metadata in that batch;
+    // Complete follows the archive's Delivered (`scoped_private.rs` 589-625), after admitted rows
+    // but not after the projection. What says the node's Session listing is settled is
+    // `provisional` (`session_projection/query.rs` `session_query_view`): true while the fold has
+    // not published, its published revision is not (public revision, `private_generation`),
+    // metadata is dirty, or a Session upgrade runs; the app shows it as the tab row's
+    // catching-up sentence (`SessionTabs.catching`). E is new PRIVATE Session activity the author
+    // opens and ends after Complete: a listing that lists E and is not provisional is a
+    // published fold of every input generation up to E, so the recovered records, stored before
+    // Complete, are in it. Only then is C's absence read, twice running, both lists coherent (E
+    // listed, no sentence before, with or after the menu opened).
+    hook(
+        BARRIER,
+        "UserPromptSubmit",
+        serde_json::json!({ "prompt": BARRIER_PROMPT }),
+    );
+    app.see(&tab_barrier, "(14) Session E's tab");
+    hook(
+        BARRIER,
+        "SessionEnd",
+        serde_json::json!({ "reason": "prompt_input_exit" }),
+    );
+    settled(app, &tab_barrier, "(14) Session E leaving the open ones");
+    let until = Instant::now() + TIMEOUT;
+    let mut settled_without = 0;
+    let read = loop {
+        let read = ended_now(app, "(14) Ended after the recovery");
+        if read.lists(middle) {
+            break read;
+        }
+        // A settled list without C, read again and the same: two reads, no clock between them.
+        settled_without = if read.lists(barrier) && !read.said {
+            settled_without + 1
+        } else {
+            0
+        };
+        if settled_without == 2 {
+            panic!(
+                "PRODUCT (14): after Recover older Session history from the author said \
+                 {complete:?}, the phone's Ended lists Session E, which ended after it, and not \
+                 Session C, which the phone had missed and the author holds; it lists {:?} and \
+                 the tab row says nothing of catching up or a refusal",
+                read.items()
+            );
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE (14): Ended did not list Session E (ended after the recovery) \
+             without a catching-up or refusal sentence within {}s; it lists {:?} (sentence \
+             shown: {})",
+            TIMEOUT.as_secs(),
+            read.items(),
+            read.said
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    eprintln!(
+        "(14) after the recovery the phone's Ended lists {:?}: Session C is there",
+        read.items()
+    );
+
+    // C, from Ended: the exact original entry the author keeps (its row is `entry-line-` and the
+    // entry hash, which `FfiSessionEntry.id` is, `SessionScreen`'s `EntryRow`), its words the
+    // typed prompt as the line says it, and no prompt field (it ended). The app shows neither the
+    // entry's author nor its time on the row: the author is the node the phone names `ALIAS`,
+    // whose item the Session was opened from, and the hash, which the author's signed original
+    // determines, is what ties the row to its author, time, Session and body.
+    open_from_ended(app, middle, "(14) Session C from Ended");
+    app.see("session-coverage", "(14) Session C read");
+    let row = format!("entry-line-{}", original.entry);
+    let prompt = app.ask(serde_json::json!({ "do": "find", "id": row,
+        "within": TIMEOUT.as_secs_f64() }));
+    if prompt["ok"] != true {
+        let waiting = |id: &str, app: &mut PhoneApp| {
+            app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }))["ok"] == true
+        };
+        assert!(
+            waiting("session-catching-up", app) || waiting("session-note", app),
+            "PRODUCT (14): Session C, recovered and opened from Ended, does not show the \
+             author's original entry {} ({MIDDLE_PROMPT:?}, created {} ms, by {}, Session {}); \
+             its screen: {}",
+            original.entry,
+            original.created_millis,
+            original.author,
+            original.session,
+            prompt["screen"]
+        );
+        panic!(
+            "CANNOT MEASURE (14): Session C's transcript did not show the entry {} within {}s \
+             and the app says it is catching up or notes why; its screen: {}",
+            original.entry,
+            TIMEOUT.as_secs(),
+            prompt["screen"]
+        );
+    }
+    let line = prompt["label"].as_str().unwrap_or_default();
+    assert!(
+        line.contains(&format!(
+            "typed at the terminal: {}",
+            original.body["text"].as_str().unwrap_or_default()
+        )),
+        "PRODUCT (14): the row of the author's original entry {} reads {line:?}, not its body \
+         {}",
+        original.entry,
+        original.body
+    );
+    let field = app.ask(serde_json::json!({ "do": "find", "id": "session-prompt", "within": 0 }));
+    eprintln!(
+        "(14) Session C from Ended shows its original prompt; a prompt field: {}",
+        field["ok"]
+    );
+    assert!(
+        field["ok"] != true,
+        "PRODUCT (14): the ended Session C, recovered and opened from Ended, offers a prompt field"
+    );
+    // Back to Rooms, where H-33's leg starts.
+    app.act("back");
+    app.see("composer-field", "(14) back in the room");
+    app.act("back");
+    settled(app, "composer-field", "(14) back in Rooms");
 }
 
 /// What a person could read when a Session's tab did not show: the tab row's sentence (the node's

@@ -449,10 +449,10 @@ impl PendingProjection {
                             finished: false,
                         });
                     }
-                    let was_ready = self
-                        .entries
-                        .render_view(store, sek, &self.room)?
-                        .room_views_ready()?;
+                    // Completion publishes either derived selector's finished migration.
+                    // General's read gate remains independent of public participation.
+                    let view = self.entries.render_view(store, sek, &self.room)?;
+                    let was_ready = view.room_views_ready()? && view.public_participants_ready()?;
                     let more = self.entries.advance_room_views(store, sek, &self.room)?;
                     Ok(ProjectionProgress::RoomViews {
                         more,

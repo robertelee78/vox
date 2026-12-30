@@ -9,9 +9,7 @@ pub(crate) mod pending_upgrade;
 
 /// Activity for a Session this node has not opened yet: it waits, queued, for the opening.
 pub(crate) const SESSION_NOT_OPEN: &str = "the Session is not open yet; its activity waits for it";
-use crate::node::sessionstream::{
-    Ask, Cursor, Locator, Page, Query as PrivateQuery, Record, MAX_RECORD,
-};
+use crate::node::sessionstream::{Cursor, Locator, Record, MAX_RECORD};
 
 const SUPPORT: &str = "vox/private-session-stream/v1";
 pub(super) const CONTROL_REFRESHING: &str = "Session control facts are refreshing";
@@ -22,19 +20,8 @@ const WORK_BYTES: usize = 1024 * 1024;
 const TRUST_CHANGED: &str = "private trust incarnation changed";
 pub(super) const PULL_MARKS_PER_DONOR: usize = 32;
 const PULL_CHECKPOINT_BYTES: usize = AUTHORS_HARD_LIMIT * (2048 + PULL_MARKS_PER_DONOR * 256) + 256;
-const PROJECTION_UNAVAILABLE: Digest32 = [0; 32];
 
 type TrustNonce = Option<[u8; crate::atrest::sek::NONCE_LEN]>;
-
-/// What a connection's loop asks a peer of this room's private Sessions now
-/// (`ChannelState::select_private_ask`).
-pub(crate) enum PrivateAsk {
-    Ask(Ask),
-    /// Nothing is owed of this peer now, or this node may not ask it.
-    Nothing,
-    /// The room cannot decide now; it decides at a later publication.
-    Undecided,
-}
 
 /// This node's private Session tip, `(donor incarnation, newest arrival)`: told to nobody. It
 /// wakes the connections' tellers, whose bounded discovery walk decides with the serve's own
@@ -58,8 +45,6 @@ struct PullEvidence {
 
 #[derive(Clone)]
 struct PullMark {
-    incarnation: Digest32,
-    position: u64,
     author: Digest32,
     chain: u64,
     evidence: PullEvidence,
@@ -70,12 +55,8 @@ struct PullMark {
 /// floor/evidence range, and a completed interval stays dormant on unchanged openings.
 #[derive(Clone)]
 struct PullProjection {
-    range: (u64, u64),
     basis: Digest32,
     active_basis: Option<Digest32>,
-    successor_basis: Option<Digest32>,
-    scan_after: Option<u64>,
-    scan_through: Option<u64>,
 }
 
 /// Disposable native search priority. All positions remain owed by the ordinary range.
@@ -99,298 +80,17 @@ impl PullRecent {
     }
 }
 
+/// Runtime dependencies only. The original legacy checkpoint remains sealed and unchanged;
+/// decoding validates its retired cursor/continuation fields without recreating that runtime.
 #[derive(Clone)]
 struct PullDemand {
-    incarnation: Digest32,
     marks: BTreeMap<Digest32, PullMark>,
     range: Option<(u64, u64)>,
-    scan_after: Option<u64>,
-    scan_through: Option<u64>,
-    pending: Vec<Locator>,
     completed_stamp: Option<Digest32>,
     active_stamp: Option<Digest32>,
-    successor_stamp: Option<Digest32>,
     unidentified: bool,
     rediscover: bool,
     projection: Option<PullProjection>,
-    // Last inventory kind, also the owner of pending: alternate independent intervals.
-    pending_projection: bool,
-    recent: Option<PullRecent>,
-}
-
-impl PullDemand {
-    fn ready_recent(&mut self, lo: u64, hi: u64) {
-        let recent = self.recent.get_or_insert_with(PullRecent::default);
-        recent.range = Some(match recent.range {
-            Some((first, last))
-                if recent.wait.is_none()
-                    || (lo <= last.saturating_add(1) && first <= hi.saturating_add(1)) =>
-            {
-                (first.min(lo), last.max(hi))
-            }
-            _ => (lo, hi),
-        });
-        recent.wait = None;
-    }
-
-    fn wait_recent(&mut self, position: u64, stamp: Digest32) {
-        let recent = self.recent.get_or_insert_with(PullRecent::default);
-        match recent.range {
-            Some(_) if recent.wait.is_none() => {}
-            Some((lo, hi))
-                if position >= lo.saturating_sub(1) && position <= hi.saturating_add(1) =>
-            {
-                recent.range = Some((lo.min(position), hi.max(position)));
-                // Keep the older baseline: this new blocker must not hide its eligibility.
-            }
-            _ => {
-                recent.range = Some((position, position));
-                recent.wait = Some(stamp);
-            }
-        }
-    }
-
-    fn recent_pending(&self) -> bool {
-        self.recent
-            .as_ref()
-            .is_some_and(|recent| recent.saved_projection.is_some())
-    }
-
-    fn restore_recent_projection(&mut self) {
-        if !self.pending.is_empty() {
-            return;
-        }
-        if let Some(recent) = &mut self.recent {
-            if let Some(saved) = recent.saved_projection.take() {
-                self.pending_projection = saved;
-            }
-            if recent.range.is_none() {
-                self.recent = None;
-            }
-        }
-    }
-
-    fn extend_range(&mut self, lo: u64, hi: u64, stamp: Option<Digest32>, unscanned: bool) {
-        let previous = self.range;
-        self.range = Some(match previous {
-            Some((first, last)) => (first.min(lo), last.max(hi)),
-            None => (lo, hi),
-        });
-        if let Some(active) = self.active_stamp {
-            if let Some(stamp) = stamp {
-                self.successor_stamp = (stamp != active).then_some(stamp);
-            }
-        } else if let Some(completed) = self.completed_stamp {
-            if stamp == Some(completed) {
-                let frontier = self
-                    .scan_after
-                    .or(previous.map(|(_, last)| last))
-                    .unwrap_or(lo - 1);
-                if unscanned && hi > frontier {
-                    // Keep the old unresolved prefix and its evidence baseline. Only the
-                    // newly exposed tail is work until a genuinely new baseline arrives.
-                    self.active_stamp = Some(completed);
-                    self.scan_after = Some(frontier.max(lo - 1));
-                    self.scan_through = Some(hi);
-                } else if !unscanned {
-                    self.scan_after = Some(frontier.max(hi));
-                }
-            }
-        } else if previous.is_none() && !unscanned {
-            self.completed_stamp = stamp;
-            self.scan_after = Some(hi);
-        }
-    }
-
-    fn extend_projection(&mut self, position: u64, basis: Digest32) {
-        if let Some(projection) = &mut self.projection {
-            projection.range.0 = projection.range.0.min(position);
-            projection.range.1 = projection.range.1.max(position);
-            if let Some(active) = projection.active_basis {
-                projection.successor_basis = (active != basis).then_some(basis);
-            }
-        } else {
-            self.projection = Some(PullProjection {
-                range: (position, position),
-                basis,
-                active_basis: None,
-                successor_basis: None,
-                scan_after: Some(position),
-                scan_through: None,
-            });
-        }
-    }
-
-    fn finish_scan(&mut self) {
-        if !self.pending.is_empty() {
-            return;
-        }
-        if let Some(projection) = &mut self.projection {
-            if let Some(active) = projection.active_basis.filter(|_| {
-                projection
-                    .scan_after
-                    .zip(projection.scan_through)
-                    .is_some_and(|(after, end)| after >= end)
-            }) {
-                projection.active_basis = None;
-                projection.basis = active;
-                projection.scan_through = None;
-                // A later opening basis is coalesced, not allowed to restart a finite pass.
-                if projection
-                    .successor_basis
-                    .take()
-                    .is_some_and(|next| next != projection.basis)
-                {
-                    projection.scan_after = None;
-                }
-            }
-        }
-        if let Some(active) = self.active_stamp {
-            if let Some((after, end)) = self.scan_after.zip(self.scan_through) {
-                if after >= end {
-                    self.completed_stamp = Some(active);
-                    self.active_stamp = None;
-                    self.scan_through = None;
-                    let successor = self.successor_stamp.take();
-                    if successor.is_some_and(|next| next != active) {
-                        // The old obligations remain: a changed baseline must revisit them.
-                        self.completed_stamp = None;
-                    } else if self.range.is_some_and(|(_, hi)| hi > end) {
-                        // Continue above the proven frontier, never at the old range's lo.
-                        self.active_stamp = Some(active);
-                        self.scan_through = self.range.map(|(_, hi)| hi);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-struct AutoSelection {
-    query: PrivateQuery,
-    cursor: Cursor,
-    stamp: Digest32,
-    authority_generation: u64,
-    projection: bool,
-    recent: bool,
-    attempted: Option<(PullEvidence, Option<Digest32>)>,
-}
-
-fn encode_pull_demands(e: &mut Encoder, demands: &BTreeMap<Digest32, PullDemand>) -> Result<()> {
-    if demands.len() > AUTHORS_HARD_LIMIT {
-        return Err(Error::MalformedAtRest("private pull demand peer bound"));
-    }
-    e.array(demands.len());
-    for (peer, demand) in demands {
-        if demand.marks.len() > PULL_MARKS_PER_DONOR {
-            return Err(Error::MalformedAtRest("private pull demand mark bound"));
-        }
-        if let Some(recent) = &demand.recent {
-            recent.validate(&demand.pending, demand.pending_projection)?;
-        }
-        e.array(15)
-            .bytes(peer)
-            .bytes(&demand.incarnation)
-            .array(demand.marks.len());
-        for (hash, mark) in &demand.marks {
-            e.array(11)
-                .bytes(hash)
-                .bytes(&mark.incarnation)
-                .uint(mark.position)
-                .bytes(&mark.author)
-                .uint(mark.chain)
-                .uint(mark.evidence.floor_revision)
-                .uint(mark.evidence.authority_generation)
-                .uint(mark.evidence.membership)
-                .bytes(&mark.evidence.release)
-                .bytes(
-                    mark.evidence
-                        .trust
-                        .as_ref()
-                        .map_or(&[][..], |nonce| &nonce[..]),
-                )
-                .bytes(
-                    mark.projection_wait
-                        .as_ref()
-                        .map_or(&[][..], |stamp| &stamp[..]),
-                );
-        }
-        match demand.range {
-            Some((lo, hi)) => {
-                e.array(2).uint(lo).uint(hi);
-            }
-            None => {
-                e.array(0);
-            }
-        }
-        match demand.scan_after {
-            Some(after) => {
-                e.array(1).uint(after);
-            }
-            None => {
-                e.array(0);
-            }
-        }
-        match demand.scan_through {
-            Some(through) => {
-                e.array(1).uint(through);
-            }
-            None => {
-                e.array(0);
-            }
-        }
-        if demand.pending.len() > WORK_ROWS {
-            return Err(Error::MalformedAtRest("private pull pending bound"));
-        }
-        e.array(demand.pending.len());
-        for locator in &demand.pending {
-            e.array(2).uint(locator.id).bytes(&locator.hash);
-        }
-        for stamp in [
-            demand.completed_stamp,
-            demand.active_stamp,
-            demand.successor_stamp,
-        ] {
-            e.bytes(stamp.as_ref().map_or(&[][..], |value| &value[..]));
-        }
-        e.uint(u64::from(demand.unidentified));
-        e.uint(u64::from(demand.rediscover));
-        if let Some(projection) = &demand.projection {
-            e.array(7)
-                .uint(projection.range.0)
-                .uint(projection.range.1)
-                .bytes(&projection.basis);
-            for stamp in [projection.active_basis, projection.successor_basis] {
-                e.bytes(stamp.as_ref().map_or(&[][..], |value| &value[..]));
-            }
-            for cursor in [projection.scan_after, projection.scan_through] {
-                e.array(usize::from(cursor.is_some()));
-                if let Some(cursor) = cursor {
-                    e.uint(cursor);
-                }
-            }
-        } else {
-            e.array(0);
-        }
-        e.uint(u64::from(demand.pending_projection));
-        if let Some(recent) = &demand.recent {
-            e.array(3);
-            if let Some((lo, hi)) = recent.range {
-                e.array(2).uint(lo).uint(hi);
-            } else {
-                e.array(0);
-            }
-            e.bytes(recent.wait.as_ref().map_or(&[][..], |stamp| &stamp[..]));
-            e.array(usize::from(recent.saved_projection.is_some()));
-            if let Some(saved) = recent.saved_projection {
-                e.uint(u64::from(saved));
-            }
-        } else {
-            e.array(0);
-        }
-    }
-    Ok(())
 }
 
 fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDemand>> {
@@ -420,7 +120,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             return Err(Error::MalformedAtRest("private pull demand row"));
         }
         let peer = digest(d)?;
-        let incarnation = digest(d)?;
+        let _incarnation = digest(d)?;
         let count = d.array()?;
         if count > PULL_MARKS_PER_DONOR {
             return Err(Error::MalformedAtRest("private pull demand mark bound"));
@@ -431,7 +131,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
                 return Err(Error::MalformedAtRest("private pull demand mark"));
             }
             let hash = digest(d)?;
-            let source = digest(d)?;
+            let _source = digest(d)?;
             let position = d.uint()?;
             let author = digest(d)?;
             let chain = d.uint()?;
@@ -449,8 +149,6 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             };
             let projection_wait = stamp(d)?;
             let mark = PullMark {
-                incarnation: source,
-                position,
                 author,
                 chain,
                 evidence: PullEvidence {
@@ -478,12 +176,12 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             }
             _ => return Err(Error::MalformedAtRest("private pull demand range")),
         };
-        let scan_after = match d.array()? {
+        let _scan_after = match d.array()? {
             0 => None,
             1 => Some(d.uint()?),
             _ => return Err(Error::MalformedAtRest("private pull demand scan")),
         };
-        let scan_through = match d.array()? {
+        let _scan_through = match d.array()? {
             0 => None,
             1 => Some(d.uint()?),
             _ => return Err(Error::MalformedAtRest("private pull demand frontier")),
@@ -510,7 +208,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
         }
         let completed_stamp = stamp(d)?;
         let active_stamp = stamp(d)?;
-        let successor_stamp = stamp(d)?;
+        let _successor_stamp = stamp(d)?;
         let unidentified = match d.uint()? {
             0 => false,
             1 => true,
@@ -532,21 +230,17 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
                     }
                     let basis = digest(d)?;
                     let active_basis = stamp(d)?;
-                    let successor_basis = stamp(d)?;
+                    let _successor_basis = stamp(d)?;
                     let mut cursor = || match d.array()? {
                         0 => Ok(None),
                         1 => Ok(Some(d.uint()?)),
                         _ => Err(Error::MalformedAtRest("private projection demand cursor")),
                     };
-                    let scan_after = cursor()?;
-                    let scan_through = cursor()?;
+                    let _scan_after = cursor()?;
+                    let _scan_through = cursor()?;
                     Some(PullProjection {
-                        range: (lo, hi),
                         basis,
                         active_basis,
-                        successor_basis,
-                        scan_after,
-                        scan_through,
                     })
                 }
                 _ => return Err(Error::MalformedAtRest("private projection demand row")),
@@ -565,7 +259,7 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
                 "private projection pending without range",
             ));
         }
-        let recent = if fields == 15 {
+        let _recent = if fields == 15 {
             match d.array()? {
                 0 => None,
                 3 => {
@@ -598,20 +292,13 @@ fn decode_pull_demands(d: &mut Decoder<'_>) -> Result<BTreeMap<Digest32, PullDem
             None
         };
         let demand = PullDemand {
-            incarnation,
             marks,
             range,
-            scan_after,
-            scan_through,
-            pending,
             completed_stamp,
             active_stamp,
-            successor_stamp,
             unidentified,
             rediscover,
             projection,
-            pending_projection,
-            recent,
         };
         if demands.insert(peer, demand).is_some() {
             return Err(Error::MalformedAtRest("duplicate private pull demand peer"));
@@ -793,8 +480,6 @@ pub(super) struct PrivateSessions {
     incarnation: Option<Digest32>,
     cursors: BTreeMap<Digest32, Cursor>,
     demands: BTreeMap<Digest32, PullDemand>,
-    automatic: BTreeMap<Digest32, AutoSelection>,
-    yield_old: BTreeSet<Digest32>,
     observed_tips: BTreeMap<Digest32, Cursor>,
     tip: PrivateTip,
     revision: u64,
@@ -976,7 +661,7 @@ impl ChannelState {
         Ok(saved.attention_after)
     }
 
-    fn private_at_in(
+    pub(super) fn private_at_in(
         &self,
         snapshot: &crate::node::store::Snapshot,
         id: u64,
@@ -1068,6 +753,19 @@ impl ChannelState {
     ) -> Result<bool> {
         if self.private_sessions.controls_import || self.private_sessions.restoring {
             return Ok(false);
+        }
+        if super::session_projection::private_controls::read(
+            &store.snapshot()?,
+            &self.sek,
+            &self.channel_id,
+            super::session_projection::private_controls::Slot::Current {
+                author: *author,
+                recipient: self.me(),
+            },
+        )?
+        .is_some()
+        {
+            return Ok(true);
         }
         let read = self.entries.read(store, &self.sek, &self.channel_id)?;
         self.current_session_control_ready_in(&read, author)
@@ -1452,21 +1150,6 @@ impl ChannelState {
         })
     }
 
-    fn private_mark_attempt(
-        &self,
-        store: &Store,
-        mark: &PullMark,
-    ) -> Result<(PullEvidence, Option<Digest32>)> {
-        let projection = match mark.projection_wait {
-            Some(saved) => Some(
-                self.author_opening_fingerprint(store, &mark.author)?
-                    .unwrap_or(saved),
-            ),
-            None => None,
-        };
-        Ok((self.private_mark_evidence(store, mark)?, projection))
-    }
-
     pub(crate) fn private_refetch_evidence_changed(&self, store: &Store) -> Result<bool> {
         for demand in self.private_sessions.demands.values() {
             for mark in demand.marks.values() {
@@ -1496,205 +1179,6 @@ impl ChannelState {
             }
         }
         Ok(false)
-    }
-
-    fn select_private_refetch(
-        &self,
-        store: &Store,
-        peer: Digest32,
-    ) -> Result<Option<AutoSelection>> {
-        let Some(demand) = self.private_sessions.demands.get(&peer) else {
-            return Ok(None);
-        };
-        let Some(boundary) = self
-            .private_sessions
-            .observed_tips
-            .get(&peer)
-            .or_else(|| self.private_sessions.cursors.get(&peer))
-        else {
-            return Ok(None);
-        };
-        if boundary.incarnation != demand.incarnation || boundary.after == 0 {
-            return Ok(None);
-        }
-        let stamp = self.private_refetch_stamp(store, demand)?;
-        let snapshot = store.snapshot()?;
-        let view = governance::View::pinned(
-            &snapshot,
-            &self.sek,
-            &self.channel_id,
-            self.genesis.creator_pubkey().fingerprint(),
-            self.now_hint,
-        )?;
-        let authority_generation = view.authority_generation();
-        if let Some(locator) = demand.pending.first() {
-            return Ok(Some(AutoSelection {
-                query: PrivateQuery::ArchiveRecords {
-                    lo: locator.id,
-                    hi: locator.id,
-                    positions: vec![locator.clone()],
-                },
-                cursor: boundary.clone(),
-                stamp: if demand.pending_projection {
-                    demand
-                        .projection
-                        .as_ref()
-                        .and_then(|projection| projection.active_basis)
-                        .ok_or(Error::MalformedAtRest(
-                            "private projection pending basis missing",
-                        ))?
-                } else {
-                    stamp
-                },
-                authority_generation,
-                projection: demand.pending_projection,
-                recent: demand.recent_pending(),
-                attempted: demand
-                    .marks
-                    .get(&locator.hash)
-                    .map(|mark| self.private_mark_attempt(store, mark))
-                    .transpose()?,
-            }));
-        }
-        let recent = demand
-            .recent
-            .as_ref()
-            .filter(|recent| recent.wait.is_none_or(|wait| wait != stamp))
-            .and_then(|recent| recent.range)
-            .and_then(|(lo, hi)| {
-                let hi = hi
-                    .min(lo.saturating_add(WORK_ROWS as u64 - 1))
-                    .min(boundary.after);
-                (lo <= hi).then(|| AutoSelection {
-                    query: PrivateQuery::ArchiveInventory {
-                        lo,
-                        hi,
-                        before: hi.saturating_add(1),
-                    },
-                    cursor: boundary.clone(),
-                    stamp,
-                    authority_generation,
-                    projection: false,
-                    recent: true,
-                    attempted: None,
-                })
-            });
-        if recent.is_some() && !self.private_sessions.yield_old.contains(&peer) {
-            return Ok(recent);
-        }
-        let mut earliest: Option<(Digest32, &PullMark)> = None;
-        for (hash, mark) in &demand.marks {
-            let projection_changed = match mark.projection_wait {
-                Some(saved) => self
-                    .author_opening_fingerprint(store, &mark.author)?
-                    .is_some_and(|current| current != saved),
-                None => false,
-            };
-            if mark.incarnation == boundary.incarnation
-                && mark.position <= boundary.after
-                && (self.private_mark_evidence(store, mark)? != mark.evidence || projection_changed)
-                && earliest
-                    .as_ref()
-                    .is_none_or(|(_, held)| mark.position < held.position)
-            {
-                earliest = Some((*hash, mark));
-            }
-        }
-        if let Some((hash, mark)) = earliest {
-            return Ok(Some(AutoSelection {
-                query: PrivateQuery::ArchiveRecords {
-                    lo: mark.position,
-                    hi: mark.position,
-                    positions: vec![Locator {
-                        id: mark.position,
-                        hash,
-                    }],
-                },
-                cursor: boundary.clone(),
-                stamp,
-                authority_generation,
-                projection: false,
-                recent: false,
-                attempted: Some(self.private_mark_attempt(store, mark)?),
-            }));
-        }
-        let opening_basis = if demand.projection.is_some() {
-            self.private_opening_basis(store)?
-        } else {
-            None
-        };
-        let projection_due =
-            demand
-                .projection
-                .as_ref()
-                .zip(opening_basis)
-                .is_some_and(|(projection, basis)| {
-                    projection.active_basis.is_some() || projection.basis != basis
-                });
-        if (demand.range.is_some() || demand.unidentified || demand.rediscover)
-            && (demand.active_stamp.is_some() || demand.completed_stamp != Some(stamp))
-            && (!projection_due || demand.pending_projection)
-        {
-            let (lo, hi) = if demand.unidentified || demand.rediscover {
-                (1, demand.scan_through.unwrap_or(boundary.after))
-            } else {
-                let (lo, hi) = demand
-                    .range
-                    .ok_or(Error::Profile("private refetch range missing"))?;
-                (lo, hi.min(demand.scan_through.unwrap_or(hi)))
-            };
-            let after = demand.active_stamp.and(demand.scan_after);
-            let first = after.map_or(lo, |at| at.saturating_add(1)).max(lo);
-            let last = first
-                .saturating_add(WORK_ROWS as u64 - 1)
-                .min(hi)
-                .min(boundary.after);
-            if first <= last {
-                return Ok(Some(AutoSelection {
-                    query: PrivateQuery::ArchiveInventory {
-                        lo: first,
-                        hi: last,
-                        before: last.saturating_add(1),
-                    },
-                    cursor: boundary.clone(),
-                    stamp,
-                    authority_generation,
-                    projection: false,
-                    recent: false,
-                    attempted: None,
-                }));
-            }
-        }
-        if let Some(projection) = &demand.projection {
-            if let Some(basis) = opening_basis {
-                if projection.active_basis.is_some() || projection.basis != basis {
-                    let (lo, hi) = projection.range;
-                    let after = projection.active_basis.and(projection.scan_after);
-                    let first = after.map_or(lo, |at| at.saturating_add(1)).max(lo);
-                    let last = first
-                        .saturating_add(WORK_ROWS as u64 - 1)
-                        .min(projection.scan_through.unwrap_or(hi))
-                        .min(hi)
-                        .min(boundary.after);
-                    if first <= last {
-                        return Ok(Some(AutoSelection {
-                            query: PrivateQuery::ArchiveInventory {
-                                lo: first,
-                                hi: last,
-                                before: last.saturating_add(1),
-                            },
-                            cursor: boundary.clone(),
-                            stamp: projection.active_basis.unwrap_or(basis),
-                            authority_generation,
-                            projection: true,
-                            recent: false,
-                            attempted: None,
-                        }));
-                    }
-                }
-            }
-        }
-        Ok(recent)
     }
 
     fn restore_private_pulls(&mut self, store: &Store) -> Result<()> {
@@ -1808,12 +1292,6 @@ impl ChannelState {
 pub(crate) mod pending_session;
 
 impl ChannelState {
-    /// This node's private Session tip, never told (`PrivateTip`): what wakes the connections'
-    /// tell to decide again what each peer may be told (`history_stream::pull` tell).
-    pub(crate) fn private_tip(&self) -> tokio::sync::watch::Receiver<Cursor> {
-        self.private_sessions.tip.0.subscribe()
-    }
-
     pub(super) fn publish_private_tip(&self) {
         let now = Cursor {
             incarnation: self.private_sessions.incarnation.unwrap_or_default(),
@@ -1826,41 +1304,6 @@ impl ChannelState {
         });
     }
 
-    /// The peers the private serve would answer now (`prepare_pending_private_page`'s room and
-    /// peer preconditions). A roster, not read authorization: a Have tells each of them only a
-    /// position a native discovery quantum found it may be served (`history_stream::private::
-    /// Telling`), so a member that may read nothing here learns nothing about the feed. Empty
-    /// while this node cannot serve any. `None` while the room cannot decide whom it would
-    /// serve: its governance refreshing (`require_governance_ready`) or its Session upgrade
-    /// work running (`needs_session_upgrade`). That is a wait, not a refusal: nobody is told
-    /// anything meanwhile (the serve's own preconditions refuse too), and the room's next
-    /// publication after it ends decides again.
-    pub(crate) fn private_have_peers(&self, store: &Store) -> Option<BTreeSet<Digest32>> {
-        if self.poisoned.get() {
-            return Some(BTreeSet::new());
-        }
-        if self.needs_session_upgrade()
-            || self
-                .require_governance_ready(store, crate::time::Ms(self.now_hint))
-                .is_err()
-        {
-            return None;
-        }
-        // This snapshot already enumerates drive members. Rebuilding that roster and
-        // reopening the same local removal decision for every peer made each publication
-        // quadratic while catching up on a room's history.
-        let me = self.me();
-        if self.has_left(&me) {
-            return Some(BTreeSet::new());
-        }
-        let mut peers = self.drive_members();
-        if !peers.is_empty() && self.is_member_removed(store, &me).unwrap_or(true) {
-            return Some(BTreeSet::new());
-        }
-        peers.retain(|peer| self.room_peer_current(store, peer).unwrap_or(false));
-        Some(peers)
-    }
-
     fn private_peer_current(&self, store: &Store, peer: &Digest32) -> Result<bool> {
         // A room this node left carries no Session traffic either way (ADR-023 RL-8.1a).
         Ok(!self.has_left(&self.me())
@@ -1869,193 +1312,10 @@ impl ChannelState {
             && !self.is_member_removed(store, &self.me())?)
     }
 
-    /// What a connection's loop asks its peer of this room's private Sessions now (ruling
-    /// correction 2), from this node's durable private debt and the peer's private tip as its
-    /// Have told it (`tip`, an observation of the donor, never a permission, a read floor or
-    /// proof that earlier records are retained): the old automatic debt (`select_private_refetch`:
-    /// pending locators, marks whose evidence or opening changed, unscanned ranges and the
-    /// overflow projection), or the live tail when the tip is beyond this node's cursor for the
-    /// peer. `prefer_live`: the live tail first when both are owed. `Nothing`: nothing is owed of
-    /// this peer now, or this node may not ask it (not Drive-eligible, the peer announces no
-    /// private support, no receiver to read with). `Undecided`: the room cannot decide now (its
-    /// governance or Session floors refreshing, the peer's Session controls refreshing); the
-    /// room decides at a later publication. Every page still passes the native receive checks
-    /// (`PageFlow`).
-    pub(crate) fn select_private_ask(
-        &mut self,
-        store: &Store,
-        peer: Digest32,
-        tip: Option<&Cursor>,
-        prefer_live: bool,
-    ) -> Result<PrivateAsk> {
-        if self.poisoned.get() || self.drive.receivers.is_empty() {
-            return Ok(PrivateAsk::Nothing);
-        }
-        if !self.private_policy_ready(store, self.now_hint)? {
-            return Ok(PrivateAsk::Undecided);
-        }
-        if !self.private_peer_current(store, &peer)? {
-            return Ok(PrivateAsk::Nothing);
-        }
-        match self.supports_private(store, &peer) {
-            Ok(true) => {}
-            Ok(false) => return Ok(PrivateAsk::Nothing),
-            Err(Error::StreamRefused(why)) if why == CONTROL_REFRESHING => {
-                return Ok(PrivateAsk::Undecided);
-            }
-            Err(error) => return Err(error),
-        }
-        let revision = self.private_sessions.revision;
-        let cursor = self
-            .private_sessions
-            .cursors
-            .get(&peer)
-            .cloned()
-            .unwrap_or_default();
-        let live = tip.is_some_and(|tip| {
-            tip.after > 0 && (tip.incarnation != cursor.incarnation || tip.after > cursor.after)
-        });
-        if !(live && prefer_live) {
-            if let Some(selection) = self.select_private_refetch(store, peer)? {
-                let ask = Ask {
-                    revision,
-                    room: self.channel_id,
-                    epoch: self.epoch,
-                    query: selection.query.clone(),
-                    cursor: selection.cursor.clone(),
-                };
-                // Pending may itself carry mark evidence; snapshot its real owner rather
-                // than inferring an old nonpending turn from selection.attempted.
-                let pending = self
-                    .private_sessions
-                    .demands
-                    .get(&peer)
-                    .is_some_and(|demand| !demand.pending.is_empty());
-                if selection.recent
-                    && matches!(&selection.query, PrivateQuery::ArchiveInventory { .. })
-                {
-                    self.private_sessions.yield_old.insert(peer);
-                } else if !selection.recent && !pending {
-                    self.private_sessions.yield_old.remove(&peer);
-                }
-                self.private_sessions.automatic.insert(peer, selection);
-                return Ok(PrivateAsk::Ask(ask));
-            }
-        }
-        // The live tail asks exactly the anchor the peer told (`through`), never a search.
-        Ok(match tip.filter(|_| live) {
-            Some(through) => PrivateAsk::Ask(Ask {
-                revision,
-                room: self.channel_id,
-                epoch: self.epoch,
-                query: PrivateQuery::LiveTail {
-                    through: through.clone(),
-                },
-                cursor,
-            }),
-            None => PrivateAsk::Nothing,
-        })
-    }
-
-    /// Stable generation scope for explicit private history. Ratchet iteration advances do
-    /// not change it; a durable receiver generation or membership change does.
-    pub(crate) fn private_history_scope(
-        &self,
-        store: &Store,
-        peer: &Digest32,
-    ) -> Result<(Cursor, Digest32)> {
-        self.require_governance_ready(store, crate::time::Ms(self.now_hint))?;
-        if self.poisoned.get()
-            || !self.private_peer_current(store, peer)?
-            || !self.current_session_controls_ready(store)?
-        {
-            return Err(Error::StreamRefused(
-                "private history authority is unavailable",
-            ));
-        }
-        let boundary = self
-            .private_sessions
-            .observed_tips
-            .get(peer)
-            .or_else(|| self.private_sessions.cursors.get(peer))
-            .cloned()
-            .ok_or(Error::StreamRefused(
-                "current private donor boundary is not available yet",
-            ))?;
-        Ok((boundary, self.private_pull_binding()))
-    }
-
-    pub(crate) fn private_history_ask(
-        &self,
-        store: &Store,
-        bounds: crate::node::history_demand::Bounds,
-        plan: &crate::node::history_demand::PrivatePlan,
-    ) -> Result<Ask> {
-        let (boundary, grant) = self.private_history_scope(store, &plan.donor)?;
-        if boundary.incarnation != bounds.head || grant != plan.grant || bounds.hi > boundary.after
-        {
-            return Err(Error::StreamRefused(
-                "private history donor or Drive generation changed",
-            ));
-        }
-        if let Some(gap) = plan.gap.filter(|gap| !gap.complete) {
-            let view = self
-                .entries
-                .render_view(store, &self.sek, &self.channel_id)?;
-            let scope =
-                session_gap::scope(view.snapshot(), &self.sek, &self.channel_id, gap.selector)?;
-            if scope.donor != plan.donor
-                || scope.instance != view.history_instance()
-                || scope.pull_grant != plan.grant
-                || scope.grant != self.session_gap_grant_in(&view)?
-            {
-                return Err(Error::StreamRefused(
-                    "the saved Session gap permission changed",
-                ));
-            }
-        }
-        let query = if !plan.inventory_done {
-            PrivateQuery::ArchiveInventory {
-                lo: bounds.lo,
-                hi: bounds.hi,
-                before: bounds
-                    .hi
-                    .checked_add(1)
-                    .ok_or(Error::SizeLimitExceeded("private history boundary"))?,
-            }
-        } else {
-            PrivateQuery::ArchiveRecords {
-                lo: bounds.lo,
-                hi: bounds.hi,
-                positions: plan.positions.clone(),
-            }
-        };
-        Ok(Ask {
-            revision: self.private_sessions.revision,
-            room: self.channel_id,
-            epoch: self.epoch,
-            cursor: Cursor {
-                incarnation: bounds.head,
-                after: bounds.hi,
-            },
-            query,
-        })
-    }
-
-    pub(crate) fn private_recovery_after(&self, peer: &Digest32, incarnation: Digest32) -> u64 {
-        self.private_sessions
-            .cursors
-            .get(peer)
-            .filter(|c| c.incarnation == incarnation)
-            .map_or(0, |c| c.after)
-    }
-
     pub(super) fn reset_private_pulls(&mut self) {
         self.private_sessions.revision = self.private_sessions.revision.wrapping_add(1);
         self.private_sessions.cursors.clear();
         self.private_sessions.observed_tips.clear();
-        self.private_sessions.automatic.clear();
-        self.private_sessions.yield_old.clear();
     }
 }
 
@@ -2066,89 +1326,23 @@ impl ChannelState {
         self.drive.news.push(session_gap::NEWS.to_owned());
     }
 
-    pub(crate) fn begin_session_gap(
-        &mut self,
+    pub(crate) fn session_gap_donor(
+        &self,
         store: &Store,
         instance: [u8; 16],
         selector: [u8; 16],
-    ) -> Result<(
-        crate::node::history_demand::Bounds,
-        crate::node::history_demand::PrivatePlan,
-    )> {
+    ) -> Result<Digest32> {
         let view = self
             .entries
             .render_view(store, &self.sek, &self.channel_id)?;
-        let scope = session_gap::scope(view.snapshot(), &self.sek, &self.channel_id, selector)?;
-        let current_grant = self.session_gap_grant_in(&view)?;
-        let current_instance = view.history_instance();
-        let authority_generation = governance::View::pinned(
-            view.snapshot(),
-            &self.sek,
-            &self.channel_id,
-            self.genesis.creator_pubkey().fingerprint(),
-            self.now_hint,
-        )?
-        .authority_generation();
-        let trust = view
-            .snapshot()
-            .get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                crate::node::trust::TRUST_META_KEY,
-            )?;
-        drop(view);
-        let observed = self.private_history_scope(store, &scope.donor);
-        let (boundary, grant) = match observed {
-            Ok(observed) => observed,
-            Err(error) => {
-                self.pause_session_gap(store, selector, None, &error.to_string())?;
-                return Err(error);
-            }
-        };
-        if instance != scope.instance
-            || current_instance != instance
-            || boundary.incarnation != scope.incarnation
-            || grant != scope.pull_grant
-            || current_grant != scope.grant
-        {
-            self.pause_session_gap(
-                store,
-                selector,
-                None,
-                "The original room, donor incarnation or Drive grant changed.",
-            )?;
-            return Err(Error::StreamRefused("the original Session gap authority is unavailable; acknowledge its notice and refresh"));
+        let (scope, _, _) =
+            session_gap::author_recovery(view.snapshot(), &self.sek, &self.channel_id, selector)?;
+        if scope.instance != instance || view.history_instance() != instance {
+            return Err(Error::StreamRefused(
+                "the original Session gap authority is unavailable",
+            ));
         }
-        let mut batch = store.batch()?;
-        batch.derived();
-        governance::check_authority_generation_in(
-            &batch,
-            &self.sek,
-            &self.channel_id,
-            self.genesis.creator_pubkey().fingerprint(),
-            self.now_hint,
-            authority_generation,
-        )?;
-        if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-            crate::node::trust::TRUST_META_KEY,
-        )? != trust
-            || self
-                .entries
-                .view(Transaction::Batch(&batch), &self.sek, &self.channel_id)?
-                .sparse_history_instance()
-                != instance
-        {
-            return Err(Error::StreamRefused(TRUST_CHANGED));
-        }
-        let next = session_gap::begin_in(
-            &mut batch,
-            &self.sek,
-            &self.channel_id,
-            selector,
-            scope,
-            boundary.after,
-        )?;
-        batch.commit()?;
-        self.note_session_gap_changed();
-        Ok(next)
+        Ok(scope.donor)
     }
 
     pub(crate) fn pause_session_gap(

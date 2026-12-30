@@ -535,8 +535,7 @@ impl Shares {
                 }
             }
         }
-        // The sharing session's name, as on every message from it (ADR-029 MD-2).
-        let text = crate::node::sessions::fill_name(&self.paths, &envelope.to_string());
+        let text = envelope.to_string();
         let only = match &req.session {
             None => Only::Anyone,
             Some(SessionShare::Out { .. }) => Only::Drive,
@@ -678,6 +677,7 @@ impl Shares {
             return Err(Outcome::Failed(Fault::ShuttingDown).to_string());
         };
         match crate::node::actor::apply_post_command(
+            &self.paths,
             &cmd,
             &read,
             &self.post_slots,

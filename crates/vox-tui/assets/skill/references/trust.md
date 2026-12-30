@@ -64,16 +64,17 @@ Drive over another node's Sessions is that node's grant, so its Sessions say whe
 
 List this room's Sessions as your node with `vox room sessions` and `--json`. A listed Session's
 current `can_drive` must permit the action. Read a selected Session with `vox room session`, the
-actual room and Session ID, and your node. A Read-only actor may have no selectable Session row;
-absence does not prove that the Session ended. A refused private query grants nothing.
+actual room and Session ID, and your node. Without that author's Drive, no private Session row
+is listed, and private reads and actions answer as for an unknown Session. Absence does not prove
+that a Session ended. A refused private query grants nothing.
 
-A drive you do not hold is refused, and says so: `<node> does not trust you with drive; it trusts
-you to read only, or not at all`. Which nodes **your** node lets drive, `vox trust list` shows:
+Which nodes **your** node lets drive, `vox trust list` shows:
 each entry ends `read` or `read + drive`.
 
-When drive you held is taken back (`vox trust read`), current private Session queries refuse and
-the app retires the private activity and attention surface. This cannot erase content already
-read or copied. Do not treat an old page, remembered Session ID or cached content as continuing
+When drive you held is taken back (`vox trust read`), the Session row disappears, private reads
+and actions answer as for an unknown Session, and the app retires the private activity and
+attention surface. This cannot erase content already read or copied. Do not treat an old page,
+remembered Session ID or cached content as continuing
 authority; check the current grant and honor refusal.
 
 ## What you may do

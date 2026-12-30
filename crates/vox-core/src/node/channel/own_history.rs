@@ -27,12 +27,16 @@ pub(super) struct Continuity {
     pub(super) epoch: u64,
     pub(super) generation: u64,
     pub(super) genesis: crate::governance::genesis::Genesis,
+    /// Nonsecret Drive counter only; no former chain origin or release material survives.
+    drive_generation: Option<u64>,
 }
 
 impl Continuity {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let mut d = Decoder::new(bytes);
-        if d.array()? != 5 || d.uint()? != 1 {
+        let fields = d.array()?;
+        let version = d.uint()?;
+        if !matches!((version, fields), (1, 5) | (2, 6)) {
             return Err(Error::MalformedAtRest("own continuity marker"));
         }
         let head = SignedHead::from_wire(d.bytes()?)?;
@@ -40,23 +44,41 @@ impl Continuity {
         let generation = d.uint()?;
         let genesis = crate::governance::genesis::Genesis::from_wire(d.bytes()?)?;
         genesis.accept_for_channel(&head.binding.room)?;
+        let drive_generation = if version == 1 {
+            None
+        } else {
+            match d.array()? {
+                0 => None,
+                1 => Some(d.uint()?),
+                _ => return Err(Error::MalformedAtRest("own continuity Drive counter")),
+            }
+        };
         d.finish()?;
         Ok(Self {
             head,
             epoch,
             generation,
             genesis,
+            drive_generation,
         })
     }
 
     fn bytes(&self) -> Vec<u8> {
         let mut e = Encoder::new();
-        e.array(5)
-            .uint(1)
+        e.array(6)
+            .uint(2)
             .bytes(&self.head.to_wire())
             .uint(self.epoch)
             .uint(self.generation)
             .bytes(&self.genesis.to_wire());
+        match self.drive_generation {
+            Some(generation) => {
+                e.array(1).uint(generation);
+            }
+            None => {
+                e.array(0);
+            }
+        }
         e.finish()
     }
 }
@@ -106,6 +128,7 @@ pub(super) fn save_continuity(
             Continuity::parse(&open_segment(key, SegmentKind::KeyMaterial, 0, &segment)?)
         })
         .transpose()?;
+    let drive_generation = previous.as_ref().and_then(|marker| marker.drive_generation);
     let (epoch, generation) = if let Some(previous) = previous {
         if previous.head.binding != head.binding
             || previous.genesis.body != genesis.body
@@ -124,11 +147,130 @@ pub(super) fn save_continuity(
         epoch,
         generation,
         genesis: genesis.clone(),
+        drive_generation,
     };
     let segment = seal_segment(key, SegmentKind::KeyMaterial, 0, &marker.bytes())?;
     batch.put_segment(&scope, SegmentKind::KeyMaterial, 0, &segment)?;
     batch.ruled();
     Ok(())
+}
+
+/// Captured only for a possible native Drive rotation. Its identity-keyed counter is
+/// queued with the room's new Drive state, never as a separately committed reservation.
+pub(super) struct DriveContinuity {
+    key: crate::atrest::sek::WeakSek,
+    marker: Continuity,
+    retained: bool,
+    pending: Option<u64>,
+}
+
+impl ChannelState {
+    pub(super) fn prepare_drive_continuity(&self, store: &Store) -> Result<DriveContinuity> {
+        let me = self.me();
+        let retained = load_continuity(store, &self.continuity_key, &self.channel_id, &me)?;
+        let existed = retained.is_some();
+        let marker = match retained {
+            Some(marker) => marker,
+            None => {
+                // Only an already committed, consistency-accepted public head may seed
+                // continuity. In particular, do not sign an uncommitted replacement head.
+                let head = self
+                    .history_head(store, &me)?
+                    .ok_or(Error::OwnHistoryBehind)?;
+                Continuity {
+                    head,
+                    epoch: self.epoch,
+                    generation: self.sender.chain_id(),
+                    genesis: self.genesis.clone(),
+                    drive_generation: None,
+                }
+            }
+        };
+        self.checked_own_head(&marker.head)?;
+        if marker.genesis.body != self.genesis.body
+            || marker.genesis.signature != self.genesis.signature
+        {
+            return Err(Error::OwnHistoryBehind);
+        }
+        Ok(DriveContinuity {
+            key: self.continuity_key.reader(),
+            marker,
+            retained: existed,
+            pending: None,
+        })
+    }
+}
+
+impl DriveContinuity {
+    pub(super) fn highwater(&self) -> Option<u64> {
+        self.pending.or(self.marker.drive_generation)
+    }
+
+    pub(super) fn minted(&mut self, generation: u64) -> Result<()> {
+        if self
+            .highwater()
+            .is_some_and(|previous| generation <= previous)
+        {
+            return Err(Error::OwnHistoryBehind);
+        }
+        self.pending = Some(generation);
+        Ok(())
+    }
+
+    pub(super) fn queue(&self, batch: &mut crate::node::store::Batch<'_>) -> Result<()> {
+        let Some(generation) = self.pending else {
+            return Ok(());
+        };
+        self.key.with(|key| {
+            let scope = continuity_scope(
+                &self.marker.head.binding.room,
+                &self.marker.head.binding.author,
+            );
+            let current = batch
+                .get_segment_bounded(&scope, SegmentKind::KeyMaterial, 0, CONTINUITY_MAX_BYTES)?
+                .map(|segment| {
+                    Continuity::parse(&open_segment(key, SegmentKind::KeyMaterial, 0, &segment)?)
+                })
+                .transpose()?;
+            let mut marker = match current {
+                Some(marker) => marker,
+                // A confirmed End must not be undone by a previously prepared save.
+                None if self.retained => return Err(Error::OwnHistoryBehind),
+                None => Continuity {
+                    head: self.marker.head.clone(),
+                    epoch: self.marker.epoch,
+                    generation: self.marker.generation,
+                    genesis: self.marker.genesis.clone(),
+                    drive_generation: self.marker.drive_generation,
+                },
+            };
+            if marker.head.binding != self.marker.head.binding
+                || marker.genesis.body != self.marker.genesis.body
+                || marker.genesis.signature != self.marker.genesis.signature
+                || marker.head.root.leaves < self.marker.head.root.leaves
+                || (marker.head.root.leaves == self.marker.head.root.leaves
+                    && marker.head.id() != self.marker.head.id())
+                || marker.drive_generation < self.marker.drive_generation
+                || marker
+                    .drive_generation
+                    .is_some_and(|previous| generation <= previous)
+            {
+                return Err(Error::OwnHistoryBehind);
+            }
+            marker.drive_generation = Some(generation);
+            let segment = seal_segment(key, SegmentKind::KeyMaterial, 0, &marker.bytes())?;
+            batch.put_segment(&scope, SegmentKind::KeyMaterial, 0, &segment)?;
+            batch.ruled();
+            Ok(())
+        })
+    }
+
+    pub(super) fn committed(&mut self) {
+        if let Some(generation) = self.pending.take() {
+            self.marker.drive_generation = Some(generation);
+            self.retained = true;
+        }
+    }
 }
 
 pub(crate) fn erase_continuity(

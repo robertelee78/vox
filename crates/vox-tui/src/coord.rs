@@ -5,10 +5,8 @@
 //! everything a post must carry to be a valid work-coordination message, and it is
 //! one code path so that no verb can forget a part of it:
 //!
-//! - **the session** (`from`) — ownership is `(author fingerprint, session)`, so a
-//!   claim with no session is refused rather than attributed to the whole harness;
-//! - **the context** (`at`) — the repository, worktree, branch and directory the
-//!   session is working in, read from Git rather than trusted to a caller;
+//! - **the public participant** (`from`) — room-scoped, independently random ownership,
+//!   mapped to the actual sending Session only in this author's private profile;
 //! - **the operation id** (`data.op`) — supplied by the caller for a real retry, or
 //!   minted as a convenience;
 //! - **the claim-rules stamp** (`data.claims`) — independent of the package version;
@@ -20,7 +18,7 @@
 
 use vox_agentcomms::claim::{self, Fold, Posted};
 use vox_agentcomms::envelope::{
-    is_valid_name, shown, Context, Envelope, BYE, HELLO, MAX_NAME, SHOWN_NAME, WORK_KEY,
+    is_valid_name, shown, Envelope, HELLO, MAX_NAME, SHOWN_NAME, WORK_KEY,
 };
 use vox_agentcomms::ops::{self, OpIndex, Verdict};
 use vox_agentcomms::version::{self, Stamp, VersionTable, CLAIMS_KEY, CLAIM_RULES, VOX_KEY};
@@ -248,48 +246,6 @@ pub fn require_session(flag: Option<&str>) -> Result<String, AppError> {
     }
 }
 
-/// Where this process is working, read from Git.
-///
-/// Best effort: outside a repository only `cwd` is filled, and a missing `git` is
-/// not an error — the context is information for readers, not a precondition.
-#[must_use]
-pub fn context() -> Context {
-    let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        (!s.is_empty()).then_some(s)
-    };
-    let worktree = git(&["rev-parse", "--show-toplevel"]);
-    // The repository is where the shared `.git` lives, which is not the worktree when
-    // several are checked out — the distinction ADR-020 §4 keeps both fields for.
-    let repo = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).map(|d| {
-        let p = std::path::PathBuf::from(&d);
-        if p.file_name().is_some_and(|n| n == ".git") {
-            p.parent().map_or(d.clone(), |q| q.display().to_string())
-        } else {
-            d
-        }
-    });
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD");
-    Context {
-        repo,
-        worktree,
-        branch,
-        cwd: std::env::current_dir()
-            .ok()
-            .map(|d| d.display().to_string()),
-        // Filled by the daemon from the session's registration (ADR-029 MD-2).
-        session_name: None,
-    }
-}
-
 /// A fresh operation id: `op-` and 26 base32 characters of OS randomness.
 ///
 /// A convenience for callers that do not need to recover a lost response. A caller
@@ -324,6 +280,8 @@ pub struct Snapshot {
     pub fold: Fold,
     /// The version table.
     pub table: VersionTable,
+    /// Complete bounded newest-per-public-identity projection, including this author.
+    pub participants: Vec<version::Participant>,
     /// When it was taken.
     pub now_millis: u64,
 }
@@ -339,68 +297,18 @@ impl Snapshot {
         idx
     }
 
-    /// Whether this session's announcement still agrees with its and this node's latest
-    /// participation records. An old matching hello may have been superseded since.
-    /// Whether this session's latest counted record here still counts: within the
-    /// participation horizon and not a `bye`. Such an announcement, when stale, is one to
-    /// refresh; a session that only ever read, said bye, or whose record lapsed stays silent
-    /// (#994). Counted records and ordering as in `version::version_table`.
-    #[must_use]
-    pub fn announced_before(&self, session: &str) -> bool {
-        self.posted
-            .iter()
-            .filter(|p| {
-                p.author == self.me
-                    && p.envelope.from == session
-                    && (claim::is_claim_protocol(&p.envelope)
-                        || (p.envelope.kind == HELLO
-                            && (p.envelope.data.get(CLAIMS_KEY).is_some()
-                                || p.envelope.data.get(VOX_KEY).is_some()))
-                        || p.envelope.kind == BYE)
-            })
-            .max_by_key(|p| (p.created_millis, p.entry_hash))
-            .is_some_and(|p| {
-                p.envelope.kind != BYE
-                    && self.now_millis.saturating_sub(p.created_millis)
-                        <= version::PARTICIPATION_HORIZON_MILLIS
-            })
-    }
-
+    /// Whether this public identity has announced compatible rules and still participates.
     #[must_use]
     pub fn announced(&self, session: &str) -> bool {
-        let mut hello = false;
-        let mut latest_author: Option<&Posted> = None;
-        let mut latest_session: Option<&Posted> = None;
-        // Keep the counted records and ordering identical to version::version_table.
-        for p in self.posted.iter().filter(|p| {
-            p.author == self.me
-                && (claim::is_claim_protocol(&p.envelope)
-                    || (p.envelope.kind == HELLO
-                        && (p.envelope.data.get(CLAIMS_KEY).is_some()
-                            || p.envelope.data.get(VOX_KEY).is_some()))
-                    || p.envelope.kind == BYE)
-        }) {
-            let newer = |previous: &Posted| {
-                (p.created_millis, p.entry_hash) > (previous.created_millis, previous.entry_hash)
-            };
-            if latest_author.is_none_or(newer) {
-                latest_author = Some(p);
-            }
-            if p.envelope.from == session {
-                hello |= p.envelope.kind == HELLO
-                    && version::stamp_of(&p.envelope, CLAIM_RULES) == Stamp::Match;
-                if latest_session.is_none_or(newer) {
-                    latest_session = Some(p);
-                }
-            }
-        }
-        let current = |record: Option<&Posted>| {
-            record.is_some_and(|p| {
-                p.envelope.kind != BYE
+        self.participants
+            .iter()
+            .any(|p| p.author == self.me && p.session == session && p.stamp == Stamp::Match)
+            && self.posted.iter().any(|p| {
+                p.author == self.me
+                    && p.envelope.from == session
+                    && p.envelope.kind == HELLO
                     && version::stamp_of(&p.envelope, CLAIM_RULES) == Stamp::Match
             })
-        };
-        hello && current(latest_author) && current(latest_session)
     }
 }
 
@@ -880,15 +788,242 @@ pub async fn snapshot(client: &mut IpcClient, channel_id: Digest32) -> Result<Sn
     let posted = posted_of(&rows);
     drop(rows);
     let now = now_millis();
-    let fold = claim::fold(&posted, CLAIM_RULES, now);
-    let table = version::version_table(&posted, me, &roster, CLAIM_RULES, now, &fold);
+    let mut fold = claim::fold(&posted, CLAIM_RULES, now);
+    let mut resources = std::collections::BTreeMap::new();
+    let mut after = None;
+    let mut anchor = None;
+    loop {
+        let page = crate::room_cli::board_page(
+            client,
+            channel_id,
+            vox_core::node::work_board::Section::Claims,
+            after,
+        )
+        .await?;
+        if anchor.is_none() {
+            anchor = Some(page.cursor.clone());
+        }
+        for row in page.rows {
+            if let vox_core::node::work_board::Row::Claim { resource, state } = row {
+                if resources.len() == COORD_ROWS {
+                    return Err(AppError::Usage(
+                        "claim table exceeds this reader's capacity".into(),
+                    ));
+                }
+                resources.insert(resource, state);
+            }
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    // Canonical resource custody comes from the daemon's pinned board, not a second
+    // fixed-type reconstruction. The typed rows retain operation/attempt witnesses.
+    fold.resources = resources;
+    let mut participants = Vec::new();
+    let mut after = anchor.map(|mut cursor| {
+        cursor.section = vox_core::node::work_board::Section::Participants;
+        cursor.offset = 0;
+        cursor
+    });
+    loop {
+        let page = crate::room_cli::board_page(
+            client,
+            channel_id,
+            vox_core::node::work_board::Section::Participants,
+            after,
+        )
+        .await?;
+        for row in page.rows {
+            if let vox_core::node::work_board::Row::Participant(participant) = row {
+                if participants.len() == COORD_ROWS {
+                    return Err(AppError::Usage(
+                        "public participant table exceeds this reader's capacity".into(),
+                    ));
+                }
+                participants.push(participant);
+            }
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    participants.retain(|p| roster.contains(&p.author));
+    let table = VersionTable {
+        mine: CLAIM_RULES.to_owned(),
+        participants: participants
+            .iter()
+            .filter(|p| p.author != me)
+            .cloned()
+            .collect(),
+    };
     Ok(Snapshot {
         me,
         posted,
         fold,
         table,
+        participants,
         now_millis: now,
     })
+}
+
+/// Add an explicit old-public-work witness only for the exact local source that owned
+/// it. Central post admission independently checks the signed witness before signing.
+#[allow(clippy::too_many_arguments)] // Preserve the exact public operation and local custody witness inputs.
+pub(crate) async fn prepare_adoption(
+    client: &mut IpcClient,
+    room: Digest32,
+    source: &str,
+    handle: &str,
+    kind: &str,
+    op: &str,
+    snap: &Snapshot,
+    data: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AppError> {
+    if !matches!(
+        kind,
+        claim::CLAIM
+            | claim::RELEASE
+            | claim::HANDOFF
+            | claim::RENEW
+            | vox_agentcomms::envelope::work::DECLINE
+    ) {
+        return Ok(());
+    }
+    // Retrying after the owner changed must retain the original field (or its absence).
+    if let Some(prior) = op_group(client, room, op)
+        .await?
+        .into_iter()
+        .find(|post| post.author == snap.me && post.envelope.from == handle)
+    {
+        if let Some(witness) = prior.envelope.data.get("adopt_acquisition") {
+            data.insert("adopt_acquisition".into(), witness.clone());
+        }
+        return Ok(());
+    }
+    if data.contains_key("adopt_acquisition") {
+        return Ok(());
+    }
+    let resource = data
+        .get("resource")
+        .or_else(|| data.get("work"))
+        .and_then(serde_json::Value::as_str);
+    let witness = resource
+        .and_then(|resource| snap.fold.resources.get(resource))
+        .and_then(|state| match state {
+            claim::State::Held {
+                owner, acquisition, ..
+            } if owner.author == snap.me
+                && owner.session == source
+                && !vox_core::node::public_participant::is_handle(&owner.session) =>
+            {
+                Some(*acquisition)
+            }
+            claim::State::Pending {
+                to_fp,
+                to_session: Some(target),
+                handoff,
+                ..
+            } if *to_fp == snap.me
+                && target == source
+                && !vox_core::node::public_participant::is_handle(target)
+                && matches!(kind, claim::CLAIM | vox_agentcomms::envelope::work::DECLINE) =>
+            {
+                Some(*handoff)
+            }
+            _ => None,
+        });
+    if let Some(witness) = witness {
+        data.insert("adopt_acquisition".into(), claim::b32(&witness).into());
+    }
+    Ok(())
+}
+
+/// Work prose does not enlarge the claim-protocol input. The first continuation of
+/// legacy held work adopts it with one ordinary claim, then posts the work separately.
+#[allow(clippy::too_many_arguments)] // Existing posting context and immutable snapshot cross one custody boundary.
+pub(crate) async fn adopt_before_work(
+    paths: &vox_core::node::paths::Paths,
+    client: &mut IpcClient,
+    room: Digest32,
+    source: &str,
+    handle: &str,
+    kind: &str,
+    data: &serde_json::Map<String, serde_json::Value>,
+    snap: Snapshot,
+) -> Result<Snapshot, AppError> {
+    if !matches!(
+        kind,
+        vox_agentcomms::envelope::work::WORKING
+            | vox_agentcomms::envelope::work::RESULT
+            | vox_agentcomms::envelope::work::FAILED
+    ) {
+        return Ok(snap);
+    }
+    let resource = data
+        .get("resource")
+        .or_else(|| data.get("work"))
+        .and_then(serde_json::Value::as_str);
+    let Some((resource, acquisition)) =
+        resource.and_then(|resource| match snap.fold.resources.get(resource) {
+            Some(claim::State::Held {
+                owner, acquisition, ..
+            }) if owner.author == snap.me
+                && owner.session == source
+                && !vox_core::node::public_participant::is_handle(&owner.session) =>
+            {
+                Some((resource, *acquisition))
+            }
+            _ => None,
+        })
+    else {
+        return Ok(snap);
+    };
+    if data
+        .get("resource")
+        .zip(data.get("work"))
+        .is_some_and(|(resource, work)| resource != work)
+    {
+        return Err(AppError::Usage(
+            "adoption resource and work disagree".into(),
+        ));
+    }
+    // Derived only from already-public identity/acquisition, never the private source.
+    let digest = vox_core::hash::sha256_concat(&[
+        b"public-work-adoption-v1",
+        handle.as_bytes(),
+        &acquisition,
+    ]);
+    let op = format!("adopt-{}", b32_encode(&digest));
+    let mut adoption = serde_json::Map::new();
+    adoption.insert("resource".into(), resource.into());
+    adoption.insert("adopt_acquisition".into(), claim::b32(&acquisition).into());
+    let posting = post_once(
+        paths,
+        client,
+        room,
+        &Draft {
+            kind: claim::CLAIM.into(),
+            body: format!("continuing ownership of {resource}"),
+            data: adoption,
+            ..Draft::default()
+        },
+        handle,
+        &op,
+        &snap,
+    )
+    .await?;
+    if !matches!(posting.after.fold.resources.get(resource),
+        Some(claim::State::Held { owner, acquisition: current, .. })
+            if owner.author == snap.me && owner.session == handle && *current == acquisition)
+    {
+        return Err(AppError::Usage(
+            "the legacy acquisition changed; no work continuation was posted".into(),
+        ));
+    }
+    Ok(posting.after)
 }
 
 /// The refusal, naming every incompatible worker, its version and the required one.
@@ -971,12 +1106,6 @@ pub struct Posting {
 fn envelope(draft: &Draft, session: &str, op: &str) -> Envelope {
     let mut env = Envelope::new(&draft.kind, &draft.body);
     env.from = session.to_owned();
-    // **A person's message carries no working directory or branch**: `at` is where an agent's
-    // session works (ADR-020 4.9). A post with no session is a person's (the TUI's To: or
-    // urgent, `vox room post --to` with none named), and where they ran it is nobody's business.
-    if !session.is_empty() {
-        env.at = context();
-    }
     env.to.clone_from(&draft.to);
     env.urgent = draft.urgent;
     env.re.clone_from(&draft.re);
@@ -986,6 +1115,7 @@ fn envelope(draft: &Draft, session: &str, op: &str) -> Envelope {
         env.hops = h;
     }
     let mut data = draft.data.clone();
+    data.remove("session");
     data.insert(ops::OP_KEY.into(), op.into());
     data.insert(VOX_KEY.into(), VERSION.into());
     data.insert(CLAIMS_KEY.into(), CLAIM_RULES.into());
@@ -1015,6 +1145,8 @@ pub async fn post_once(
     op: &str,
     before: &Snapshot,
 ) -> Result<Posting, AppError> {
+    vox_core::node::public_participant::check_origin(paths, &channel_id, session)
+        .map_err(AppError::Usage)?;
     let env = envelope(draft, session, op);
     // Caller-supplied data may also contain recognized origin metadata. Do not sign a
     // malformed envelope that readers would have to exclude from ordinary attention.
@@ -1023,6 +1155,49 @@ pub async fn post_once(
     let mine = ops::semantic(&env);
     // This operation's group, read by its id (V210-120): not every row of the room.
     let group = op_group(client, channel_id, op).await?;
+    // A retry of an already signed legacy operation returns its original identity and
+    // bytes; it must not republish the private source or create a new effect under pH.
+    if let Some(binding) =
+        vox_core::node::public_participant::local_source(paths, &channel_id, session)
+            .map_err(AppError::Usage)?
+    {
+        let legacy: Vec<_> = group
+            .iter()
+            .filter(|post| {
+                post.author == before.me
+                    && (post.envelope.from == binding.session || post.envelope.from == session)
+                    && version::stamp_of(&post.envelope, "1") == Stamp::Match
+            })
+            .collect();
+        if let Some(original) = legacy.first() {
+            let mut expected = env.clone();
+            expected.from.clone_from(&original.envelope.from);
+            if let Some(data) = expected.data.as_object_mut() {
+                data.remove("adopt_acquisition");
+                data.insert(CLAIMS_KEY.into(), "1".into());
+            }
+            if group.iter().all(|post| {
+                post.author != before.me
+                    || ((post.envelope.from == binding.session || post.envelope.from == session)
+                        && ops::semantic(&post.envelope) == ops::semantic(&expected))
+            }) {
+                let entry_hash = match index_of(&group).verdict(
+                    original.author,
+                    &original.envelope,
+                    original.entry_hash,
+                ) {
+                    Some(Verdict::Duplicate { of }) => of,
+                    _ => original.entry_hash,
+                };
+                return Ok(Posting {
+                    entry_hash,
+                    op: op.to_owned(),
+                    status: "already-posted",
+                    after: snapshot(client, channel_id).await?,
+                });
+            }
+        }
+    }
     let prior: Vec<&Posted> = group
         .iter()
         .filter(|p| p.author == before.me && ops::op_of(&p.envelope) == Some(op))
@@ -1166,10 +1341,8 @@ pub async fn participate(
 /// Post this session's stamped `hello`: the version it runs now, how it can be reached and
 /// which machine it runs on. Returns the room as it stands after the post.
 ///
-/// Called by every participating verb that finds the session unannounced, and by the harness
-/// hook when a session's last announcement carries another version than the vox installed
-/// now (#994): a session that only reads would otherwise keep its old stamp for a day after
-/// an update, and refuse coordination for everyone.
+/// Called only by public actions. Private opening, draining, renaming and ending never
+/// introduce, refresh or retire a public participant.
 ///
 /// # Errors
 /// A node error.
@@ -1180,20 +1353,13 @@ pub async fn announce(
     session: &str,
     snap: &Snapshot,
 ) -> Result<Snapshot, AppError> {
-    // **How it can be reached rides the hello** (V030-17): a sender on another node cannot
-    // see this node's session registrations, so it learns from the room whether an urgent
-    // message can interrupt this session.
     let mut data = serde_json::Map::new();
-    data.insert(
-        crate::wake::WAKE_KEY.into(),
-        crate::wake::reachability(paths, session).into(),
-    );
     // **And which machine it runs on** (ADR-020 §4.9b): filled here, from the machine, never
     // by the model.
     crate::platform::insert(&mut data);
     let hello = Draft {
         kind: HELLO.into(),
-        body: format!("session {session} runs vox {VERSION}"),
+        body: format!("public agent participant runs vox {VERSION}"),
         data,
         ..Draft::default()
     };

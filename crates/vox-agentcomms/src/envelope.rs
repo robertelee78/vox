@@ -2,19 +2,29 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The public participant namespace is independent of every private Session identifier.
+#[must_use]
+pub fn is_public_participant(handle: &str) -> bool {
+    handle.len() == 55
+        && handle.starts_with("ph-")
+        && handle.as_bytes()[3..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(c))
+}
+
 /// Envelope version this build writes.
 pub const VERSION: u64 = 1;
 
-/// Reserved: a session announcing itself, with the card the roster is built from.
+/// Reserved: a public participant explicitly announcing its protocol and platform.
 pub const HELLO: &str = "hello";
-/// Reserved: a session leaving.
+/// Reserved: an explicit public participant departure, unrelated to private Session end.
 pub const BYE: &str = "bye";
 /// Reserved: plain text from a human. Text with no envelope at all **is** a `say`.
 pub const SAY: &str = "say";
-/// Reserved: `vox room ping` asking a node which agent sessions it holds (V030-16). Answered by
+/// Reserved: `vox room ping` asking for public participation and protocol. Answered by
 /// that node's daemon, never by a model: no drain shows it and it wakes nobody.
 pub const PING: &str = "ping";
-/// Reserved: a daemon's answer to a [`PING`], listing its sessions. Like the ping, never shown to
+/// Reserved: a daemon's public answer to a [`PING`]. Like the ping, never shown to
 /// a model and never a wake.
 pub const PONG: &str = "pong";
 

@@ -583,8 +583,8 @@ fn full_room_id(link: &str, shown: &str) -> String {
 /// LT-1–6 (#724): the app's saved personal-node choice is apparatus; every grant, join,
 /// displayed alias, decision and restart is exercised through the shipped binary. No app runs.
 /// Mutant: grant the personal node only Read; the personal-drive assertion must turn PRODUCT red.
-/// Revocation mutant: omit the read-only blacklist insertion; the 15-second keyring and Session
-/// target assertions must report PRODUCT after the automatic local rule restores drive.
+/// Revocation mutant: omit the read-only blacklist insertion; the 15-second keyring and private
+/// Session Drive assertions must report PRODUCT after the automatic local rule restores drive.
 #[test]
 #[ignore = "real binaries with production Argon2id; run in release"]
 fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
@@ -830,7 +830,7 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
         a.run(&["status", "--json", "--node", names[3]], ""),
         a.log()
     );
-    // The worker's real Session is visible and addressable to the personal node before narrowing.
+    // The worker's private Session is visible with Drive, but never a public routing alias.
     const REVOKE_SESSION: &str = "79979979-aaaa-4bbb-8ccc-000000001113";
     let transcript = a._tmp.path().join("revocation-transcript.jsonl");
     std::fs::write(&transcript, "").expect("APPARATUS: synthetic Session transcript");
@@ -864,27 +864,119 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
         "APPARATUS: Session hook failed: {}",
         String::from_utf8_lossy(&hook_output.stderr)
     );
-    let target = format!("{}/{REVOKE_SESSION}", fps[1]);
+    let mut listed = (false, String::new(), String::new());
+    assert!(
+        wait_until(Duration::from_secs(45), || {
+            listed = a.run(&["room", "sessions", &room, "--json", "--node", person], "");
+            listed.0
+                && listed
+                    .1
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .any(|line| {
+                        let row: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+                            panic!("PRODUCT: malformed Session listing: {line}; {e}")
+                        });
+                        row["id"] == REVOKE_SESSION && row["can_drive"] == true
+                    })
+        }),
+        "PRODUCT: personal node could not discover and drive the worker's staged private Session: {listed:?}"
+    );
+    // Only an explicit public action creates a routable participant. Read its actual handle
+    // from the shipped command, never derive it from the private Session identifier.
+    let (ok, out, err) = a.run(
+        &[
+            "room",
+            "post",
+            &room,
+            "--session",
+            REVOKE_SESSION,
+            "--json",
+            "public-participation-before-revocation",
+            "--node",
+            names[1],
+        ],
+        "",
+    );
+    assert!(
+        ok,
+        "PRODUCT: worker could not explicitly participate publicly: {out}{err}"
+    );
+    let receipt: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("PRODUCT: public post receipt is not JSON: {out}; {e}"));
+    let handle = receipt["session"]
+        .as_str()
+        .expect("PRODUCT: public post receipt omitted its participant handle");
+    assert!(
+        handle.starts_with("ph-") && handle != REVOKE_SESSION,
+        "PRODUCT: public participation exposed its private Session id: {receipt}"
+    );
+    let public_target = format!("{}/{handle}", fps[1]);
+    let public_post = |text: &str| {
+        a.run(
+            &[
+                "room",
+                "post",
+                &room,
+                "--to",
+                &public_target,
+                text,
+                "--node",
+                person,
+            ],
+            "",
+        )
+    };
     let mut attempt = (false, String::new(), String::new());
     assert!(
         wait_until(Duration::from_secs(45), || {
-            attempt = a.run(
-                &[
-                    "room",
-                    "post",
-                    &room,
-                    "--to",
-                    &target,
-                    "before-revocation",
-                    "--node",
-                    person,
-                ],
-                "",
-            );
+            attempt = public_post("before-revocation");
             attempt.0
         }),
-        "APPARATUS: personal node could not address the staged Session: {attempt:?}"
+        "PRODUCT: personal node could not address the worker's public participant: {attempt:?}"
     );
+    let target = format!("{}/{REVOKE_SESSION}", fps[1]);
+    let unknown_session = "unknown-session-revocation-control";
+    let unknown_target = format!("{}/{unknown_session}", fps[1]);
+    let private_target_refused = |when: &str| {
+        let hidden = a.run(
+            &[
+                "room", "post", &room, "--to", &target, when, "--node", person,
+            ],
+            "",
+        );
+        let unknown = a.run(
+            &[
+                "room",
+                "post",
+                &room,
+                "--to",
+                &unknown_target,
+                when,
+                "--node",
+                person,
+            ],
+            "",
+        );
+        assert!(
+            !hidden.0
+                && !unknown.0
+                && unknown.2.contains("unknown public participant in this room"),
+            "PRODUCT: {when}, private and unknown Session ids must both be unknown public targets: {hidden:?}; {unknown:?}"
+        );
+        assert_eq!(
+            (
+                hidden.1.replace(REVOKE_SESSION, "<session>"),
+                hidden.2.replace(REVOKE_SESSION, "<session>"),
+            ),
+            (
+                unknown.1.replace(unknown_session, "<session>"),
+                unknown.2.replace(unknown_session, "<session>"),
+            ),
+            "PRODUCT: {when}, public target resolution disclosed private Session existence"
+        );
+    };
+    private_target_refused("before-revocation");
     let started = Instant::now();
     manual(&["trust", "read", &fps[0], "--node", names[1]]);
     // Reasserting ordinary trust is not an explicit grant of Drive.
@@ -912,22 +1004,11 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
             .any(|line| line.contains(&fps[0]) && line.ends_with("read")),
         "PRODUCT: explicit read-only choice was reversed after 15s: {shown}"
     );
-    let (ok, out, err) = a.run(
-        &[
-            "room",
-            "post",
-            &room,
-            "--to",
-            &target,
-            "after-revocation",
-            "--node",
-            person,
-        ],
-        "",
-    );
+    private_target_refused("after-revocation");
+    let (ok, out, err) = public_post("after-revocation");
     assert!(
-        !ok && format!("{out}{err}").contains("this node cannot read that Session"),
-        "PRODUCT: after 15 seconds Session addressing did not refuse for lack of read access: {out}{err}"
+        ok,
+        "PRODUCT: withdrawing Drive must not hide an explicitly participating public target: {out}{err}"
     );
     let (ok, out, err) = a.run(
         &[
@@ -942,9 +1023,33 @@ fn local_nodes_trust_each_other_without_a_prompt_and_remember_removals() {
         ],
         "",
     );
+    let unknown = a.run(
+        &[
+            "room",
+            "session",
+            &room,
+            unknown_session,
+            "--say",
+            "must not arrive",
+            "--node",
+            person,
+        ],
+        "",
+    );
     assert!(
-        !ok && format!("{out}{err}").contains("this node cannot read that Session"),
-        "PRODUCT: after 15 seconds Drive did not refuse for lack of Session read access: {out}{err}"
+        !ok && !unknown.0 && unknown.2.contains("no Session in this room is named"),
+        "PRODUCT: withdrawn and unknown Drive targets must both be unknown: {out}{err}; {unknown:?}"
+    );
+    assert_eq!(
+        (
+            out.replace(REVOKE_SESSION, "<session>"),
+            err.replace(REVOKE_SESSION, "<session>"),
+        ),
+        (
+            unknown.1.replace(unknown_session, "<session>"),
+            unknown.2.replace(unknown_session, "<session>"),
+        ),
+        "PRODUCT: revoked Drive target disclosed Session existence"
     );
 
     manual(&["trust", "remove", &fps[3], "--node", names[1]]);

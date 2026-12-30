@@ -435,6 +435,7 @@ impl Completed {
 struct PrekeysSaved {
     usable: bool,
     persisted: bool,
+    private_error: Option<String>,
     offered: (u64, Option<u64>),
     note: crate::node::status::PrekeyNote,
 }
@@ -460,6 +461,8 @@ type PublicKey = (Digest32, PublicationTarget);
 #[derive(Default)]
 pub(super) struct Pending {
     prekeys: Option<PrekeysPending>,
+    // Local diagnostic only: private maintenance never changes public prekey status.
+    private_prekey_error: Option<String>,
     publications: BTreeMap<PublicKey, PublicationPending>,
     journals: BTreeMap<Digest32, JournalPending>,
     join_replies: BTreeMap<Digest32, JoinPending>,
@@ -564,13 +567,18 @@ impl Node {
                 if *attachment.borrow() != epoch {
                     return Ok(None);
                 }
-                let done = ring.maintain(signer.as_ref(), now)?;
-                if done.changed() {
+                let done = ring.maintain(signer.as_ref(), now);
+                let private = ring.maintain_private(signer.as_ref(), now);
+                // Private expiry/refill never moves public offered/usable signals. A
+                // partial private error still owes its durable retirement/allocator state.
+                if done.as_ref().is_ok_and(|done| done.changed()) || ring.private_needs_save() {
                     prekeys::save(&store, signer.as_ref(), &ring)?;
                 }
+                let done = done?;
                 Ok(Some(PrekeysSaved {
                     usable: done.rotated || done.one_time_added > 0,
                     persisted: done.changed(),
+                    private_error: private.err().map(|error| error.to_string()),
                     offered: ring.offered(),
                     note: crate::node::status::PrekeyNote {
                         one_time: ring.one_time_len(),
@@ -646,6 +654,14 @@ impl Node {
             }
         };
         let Some(saved) = saved else { return };
+        if let Some(pending) = self.pending_metadata.as_mut() {
+            if pending.private_prekey_error != saved.private_error {
+                if let Some(error) = &saved.private_error {
+                    eprintln!("vox daemon: private prekey maintenance stopped: {error}");
+                }
+                pending.private_prekey_error = saved.private_error;
+            }
+        }
         if saved.persisted {
             self.prekey_maintenance_error = None;
         }

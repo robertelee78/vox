@@ -444,6 +444,8 @@ fn busy_room_reads_whole_board(alice: &Worker, bob: &Worker, room: &str) {
 /// Native rendering, plain non-link text and reopening are observed separately in the app.
 fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
     const WORK: &str = "gwa:example/room:member-work";
+    let alice_public = support::introduce_public_participant(alice, room, "alice");
+    let bob_public = support::introduce_public_participant(bob, room, "bob");
     let claim = as_session(
         alice,
         "alice",
@@ -462,7 +464,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
         ReadableWorkRow {
             id: &claim_id,
             author: &alice.b32(),
-            session: "alice",
+            session: &alice_public,
             kind: "claim",
             body: &format!("claiming {WORK}"),
             re: None,
@@ -475,7 +477,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
         .as_array()
         .expect("PRODUCT: board omitted its work rows");
     assert!(work.iter().any(|r| r["type"] == "claim" && r["member"] == alice.b32()
-        && r["session"] == "alice" && r["work"] == WORK
+        && r["session"] == alice_public && r["work"] == WORK
         && r["tags"].as_array().is_some_and(|ts| ts.iter().any(|t| t == "task:#769"))),
         "PRODUCT: daemon board omitted the current member/Session claim, task or plain work reference: {board:?}");
 
@@ -498,7 +500,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
         ReadableWorkRow {
             id: &ask_id,
             author: &alice.b32(),
-            session: "alice",
+            session: &alice_public,
             kind: "ask",
             body: "WD_ASK",
             re: None,
@@ -513,7 +515,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
                 && r["entry_hash"] == ask_id
                 && r["member"] == bob.b32()
                 && r["author"] == alice.b32()
-                && r["from"] == "alice")),
+                && r["from"] == alice_public)),
         "PRODUCT: the addressed, unanswered ask is absent from bob's board: {unread:?}"
     );
     let unrelated = as_session(
@@ -640,7 +642,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
             "--to",
             "bob",
             "--to-session",
-            "bob",
+            &bob_public,
             "--ttl",
             "600",
             "--json",
@@ -661,7 +663,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
         ReadableWorkRow {
             id: &handoff_id,
             author: &alice.b32(),
-            session: "alice",
+            session: &alice_public,
             kind: "handoff",
             body: &format!("handing {WORK} to bob"),
             re: None,
@@ -673,7 +675,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
     pending.expect_ok("read the pending handoff");
     assert!(pending.json()["work"].as_array().is_some_and(|rows| rows.iter().any(|r|
         r["type"] == "handoff" && r["entry_hash"] == handoff_id && r["member"] == bob.b32()
-            && r["session"] == "bob" && r["author"] == alice.b32() && r["from"] == "alice"
+            && r["session"] == bob_public && r["author"] == alice.b32() && r["from"] == alice_public
             && r["resource"] == WORK)),
         "PRODUCT: pending handoff omitted the exact recipient or authenticated sender/Session: {pending:?}");
     handoff_live(deadline);
@@ -694,7 +696,7 @@ fn member_work_roundtrip(alice: &Worker, bob: &Worker, room: &str) {
         .as_array()
         .expect("PRODUCT: board omitted its work rows");
     assert!(accepted_work.iter().any(|r| r["type"] == "claim" && r["work"] == WORK && r["member"] == bob.b32()
-        && r["session"] == "bob") && !accepted_work.iter().any(|r| r["entry_hash"] == handoff_id),
+        && r["session"] == bob_public) && !accepted_work.iter().any(|r| r["entry_hash"] == handoff_id),
         "PRODUCT: handoff did not become bob's claim or remained pending after acceptance: {accepted_board:?}");
     as_session(bob, "bob", &["room", "release", room, WORK, "--json"])
         .expect_ok("release member-panel work");

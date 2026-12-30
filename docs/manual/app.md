@@ -273,6 +273,18 @@ reads an earlier bounded activity page. While you inspect it, new arrivals do no
 to the newest page. If retention expires that selection, **Reload newest activity** requests a
 valid page; an expired row must not offer invented Details.
 
+Room Session coverage is shown separately from local older entries. When an upgraded room says
+**Older Session history not fully recovered**, **Recover eligible older Session history** requests
+bounded per-author history allowed by your current Drive permission. It does not recover across
+denied intervals or change grant floors. The original donor-wide gap remains visibly unresolved
+even after eligible records arrive; there is no automatic acknowledgement or claim of complete history.
+
+**Acknowledge unresolved older Session history** is a separate explicit choice to end only that
+remaining recovery obligation while retaining its audit. It does not fetch, erase or reset records,
+create receipts, settle keys, establish current access, or prove complete older coverage. Recovery
+and acknowledgement report their own outcomes, and a blocked recovery can be retried.
+See [older Session recovery](sessions.md#recover-older-session-history) for the equivalent commands.
+
 The Session has its own composer with a sender-to-destination caption. Hover the caption to
 read the full node and Session names when the window abbreviates them.
 

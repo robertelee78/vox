@@ -1257,10 +1257,45 @@ private struct RoomTimelineView: View {
             }
             .accessibilityIdentifier("session-reload-newest")
         }
+        if model.showingSession && model.sessionHistoryRecoveryAvailable {
+            Button("Recover older Session history from author") {
+                Task { await model.requestOlderSessionHistory() }
+            }
+            .disabled(model.sessionHistoryWorking || model.sessionGapWorking)
+            .accessibilityIdentifier("session-history-recover")
+        }
+        if model.showingSession, let status = model.sessionHistoryStatus {
+            Text("\(status.phase): \(status.detail)")
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityIdentifier("session-history-outcome")
+            if status.request != nil, ["more", "paused", "unavailable"].contains(status.phase) {
+                Button("Resume saved activity recovery") {
+                    Task { await model.requestOlderSessionHistory(action: "resume") }
+                }
+                .disabled(model.sessionHistoryWorking || model.sessionGapWorking)
+                .accessibilityIdentifier("session-history-resume")
+            }
+            if status.request != nil,
+               ["preparing", "pending", "more", "paused", "unavailable"].contains(status.phase) {
+                Button("Cancel saved activity recovery") {
+                    Task { await model.requestOlderSessionHistory(action: "cancel") }
+                }
+                .disabled(model.sessionHistoryControlSending || model.sessionGapWorking)
+                .accessibilityIdentifier("session-history-cancel")
+            }
+        }
         if model.showingSession, let action = model.sessionGapActionTitle {
-            Button(action) { Task { await model.actOnSessionGap() } }
-                .disabled(model.sessionGapWorking)
-                .accessibilityIdentifier("session-gap-action")
+            Button(action) { Task { await model.actOnSessionGap(acknowledge: false) } }
+                .disabled(model.sessionGapWorking || model.sessionHistoryWorking)
+                .accessibilityIdentifier("session-gap-recover")
+        }
+        if model.showingSession && model.sessionGapAcknowledgementAvailable {
+            Button("Acknowledge unresolved older Session history") {
+                Task { await model.actOnSessionGap(acknowledge: true) }
+            }
+            .help("Ends only the recovery obligation; does not recover records, settle receipts or keys, or establish complete older coverage.")
+            .disabled(model.sessionGapWorking || model.sessionHistoryWorking)
+            .accessibilityIdentifier("session-gap-acknowledge")
         }
         if !model.showingSession && model.roomReloadNeeded {
             Button("Reload newest messages") {

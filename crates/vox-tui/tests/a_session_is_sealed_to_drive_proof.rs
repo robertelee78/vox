@@ -26,13 +26,12 @@
 //!    line is proved in the tmux proof's own scratch server (a_claude_session_is_mirrored…, arm 11).
 //! 2. **Losing drive changes the key** (SC-2b). Alice downgrades bob to read (`vox trust read`).
 //!    Bob's node opens none of the entries alice's Session writes afterwards and still reads
-//!    alice's messages to the room. He is shown at most the Session's row he held, with
-//!    `can_drive: false` (ADR-029 CL-3, SC-3): a node lists `can_drive` for the authors whose
-//!    current drive key it holds, so this is his own node saying the key it has is no longer
-//!    alice's. His `vox room session` is refused with `this node cannot read that Session`
-//!    (manual: "When Drive is taken back … CLI private queries refuse"); none of its steps shows
-//!    in his timeline. On the wire, neither alice nor a relay serves him anything of it,
-//!    including after his restart (a holder that resets his ask refuses it and serves nothing).
+//!    alice's messages to the room. He sees no Session row or metadata (ADR-059 FP-7);
+//!    direct and raw reads, approvals, rejections and answers are indistinguishable from an
+//!    unknown identifier in the same room. None of its steps shows in his timeline.
+//!    On the wire, for the revision-3 asks that serve an entitled member, neither alice nor a
+//!    relay serves him anything of it — the owner answers his bare permission ask with his own
+//!    Denial — including after his restart.
 //!    Its session-address target is refused, node-only messages still work, and the owner keeps
 //!    its own Session.
 //!
@@ -42,8 +41,11 @@
 //! 6. **A late join discovers the ongoing Session, starting with its grant** (#787). Dave joins
 //!    after earlier activity, sees the open Session and reads only its subsequent steps. After
 //!    losing and regaining drive he keeps previously read history, misses the revoked interval,
-//!    and reads new steps. Raw requests to both the author and an authorized relay return no
-//!    ciphertext from before his first grant or from an earlier grant after regrant.
+//!    and reads new steps. Revision-3 requests to both the author and an authorized relay return
+//!    no ciphertext from before his first grant or from before his regrant. Once the Session has
+//!    ended, a driver granted after the end learns it as ended — retained lifecycle, none of the
+//!    missed steps — and the same Session id, opened again by the harness's hook, is open for the
+//!    author, that driver and the one who held it through the end.
 //! 7. **Every step it is owed, across pages** (ADR-057 IO-26, H-27; its own test,
 //!    `a_member_receives_every_session_step_written_while_it_was_away`). A member away while more
 //!    than a private pull page of steps is written reads them all once back; a member given drive
@@ -68,22 +70,20 @@
 //! - **Release the drive key on read** (claim 1): `drive_holders` in
 //!   `crates/vox-core/src/node/actor.rs` returns every trusted node. Carol's node opens alice's
 //!   Session entries: red PRODUCT.
-//! - **Return retained Sessions as drivable without current drive** (claim 2): the listing's
-//!   per-row `can_drive` in `session_projection/query.rs` is always true. Bob's listing after the
-//!   downgrade fails (`the room's Sessions changed; refresh the listing`): red PRODUCT in claim 2.
-//!   The flag `vox room sessions --json` prints (`sessions` in `room_cli.rs`) always true: bob's
-//!   row after the downgrade says `can_drive` true: red PRODUCT on the row check.
-//! - **Answer a Session read without current drive** (claim 2): `readable` in
-//!   `session_projection/query.rs` admits every author not refreshing. Bob's `vox room session` is
-//!   not refused with `this node cannot read that Session`: red PRODUCT.
-//! - **Serve the owner's records to a member that lost drive** (claim 2): the holder check in
-//!   `pending_upgrade/serve.rs` and the continuity range in `permitted_to`
-//!   (`private_session/pending_upgrade.rs`) both cut. Alice serves bob his pre-downgrade ciphertext
-//!   on his raw request at the position he saved: red PRODUCT. Either check alone still refuses
-//!   him there.
+//! - **List retained Sessions without current drive** (claim 2): include all members in the
+//!   visible author set in `session_projection/query.rs`. Bob's retained row survives withdrawal:
+//!   red PRODUCT on the absence assertion.
+//! - **Look up a hidden identifier** (claim 2): select exact ids among all members rather than
+//!   visible authors. Direct/raw reads or actions differ from their unknown-id control:
+//!   red PRODUCT.
+//! - **Serve a member that lost drive** (claim 2): the Drive classification in
+//!   `private_serve::serve`/`serve_scoped` cut. Alice answers bob's bare revision-3 permission
+//!   ask with her State or any record, or a relay answers him a page, where the same asks serve
+//!   an entitled member: red PRODUCT. (A relay's early holder rule, `ScopedFacts::relay_holder`,
+//!   cut alone changes nothing visible: `serve_scoped` refuses him again.)
 //! - **A relay serves a regranted member what precedes his regrant** (claim 6): the continuity
-//!   range in `permitted_to` always holds. Carol serves dave earlier step ciphertext on his raw
-//!   request at the position he saved: red PRODUCT.
+//!   range in `permitted_to` always holds. On his revision-3 Newest ask a relay serves dave a
+//!   record his own node does not list: red PRODUCT.
 //! - **A Session's file served to any trusted member** (claim 3): `Witness::allowed` in
 //!   `crates/vox-core/src/node/shares.rs` lets anyone in. Carol is served the file: red PRODUCT.
 //! - **A driven file taken without checking drive** (claim 4): the DR-2 check in `drive` in
@@ -92,22 +92,21 @@
 //!   file arm in `crates/vox-tui/src/host.rs`. The petabyte is accepted: red PRODUCT.
 //! - **No rotation on losing drive** (claim 2): `rotated` in `run_inner` of
 //!   `crates/vox-core/src/node/channel/pending_session.rs` is never true. Bob's node still holds
-//!   alice's current key: after the downgrade it lists her Session with `can_drive` true and
-//!   opens his earlier steps: red PRODUCT on the row check.
+//!   alice's current key: after the downgrade it still lists her Session and opens his earlier
+//!   steps: red PRODUCT on the absence check.
 //! - **Write an opening/end as ordinary room text** (#740): the read-only/revoked member's
 //!   `vox room read --json` exposes that lifecycle record: red PRODUCT.
 //! - **No lifecycle refresh on a new drive grant** (claim 6): Dave reads fresh chat but the
 //!   ongoing Session is missing from `vox room sessions`: red PRODUCT.
 //! - **Regrant treated as continuous permission** (claim 6): ignore the start of a recipient's
-//!   grant in later generations in `private_permitted`. The author returns old ciphertext to
-//!   Dave's raw request after regrant: red PRODUCT.
-//! - **A skipped interval kept only after a removal** (claim 7): `let gap = self.gap &&
-//!   restored;` in `pending_upgrade/page.rs`, as #1188 left it. The away member reads only the
-//!   newest page of what was written while she was away: red PRODUCT.
-//! - **A donor that serves a member below its grant floor** (claim 7): in `permitted_to`
-//!   (`pending_upgrade.rs`) the iteration floor `header.iteration < iteration` is checked only
-//!   when the recipient is the donor itself. Alice's node lists and serves dave, at her wire, the
-//!   steps from before his grant: red PRODUCT, though dave's own node still shows him none.
+//!   grant in later generations in `VerifiedControl::permits`. On his revision-3 Newest ask after
+//!   regrant the author or the relay serves dave a record from before it that his own node does
+//!   not list: red PRODUCT.
+//! - **A donor that serves a member below its grant floor** (claim 7): `VerifiedControl::permits`
+//!   no longer checks a record against the grant's `start` (the `permitted_to` iteration floor
+//!   alone is masked by it on this path). On dave's revision-3 Before ask, one position above his
+//!   grant's start, alice or a relay serves him a record from before it: red PRODUCT, though
+//!   dave's own node still shows him none.
 #![cfg(unix)]
 
 #[path = "../../vox-core/tests/support/watchdog.rs"]
@@ -117,9 +116,6 @@ mod watchdog;
 mod ports;
 #[path = "../../vox-core/tests/support/raw_sync.rs"]
 mod raw_sync;
-
-#[path = "support/test_knobs.rs"]
-mod test_knobs;
 
 #[path = "support/typed.rs"]
 mod typed;
@@ -141,6 +137,8 @@ const ROOM_PASS: &str = "channel passphrase";
 const SESSION: &str = "3f0c25bf-1d2e-4c5b-9a8f-session-proof";
 /// How many entries alice's Session writes before, and after, bob's downgrade.
 const ENTRIES: usize = 3;
+const UNKNOWN_SESSION: &str = "unknown-session-privacy-control";
+const PRIVACY_OCCURRENCE: &str = "privacy-proof-request-occurrence";
 
 /// `vox` with none of the environment of whatever runs this proof: above all no `TMUX*` (a staged
 /// hook inheriting the operator's tmux binds its session to the operator's own pane, and a drive is
@@ -490,8 +488,33 @@ fn session_row(m: &Member, room: &str) -> Option<serde_json::Value> {
         .find(|v| v["id"] == SESSION)
 }
 
-/// A person can address a visible Session, but read-only and revoked members address its node.
-fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
+/// The public post a member reads as its witness of the owner's public participant.
+const PUBLIC_WITNESS: &str = "public-participant-witness-proof";
+
+/// Whether `m`'s own participation table (`vox room board --json`, the daemon's canonical
+/// participation fold over the public rows `m` holds) lists `author`'s `handle`.
+fn board_lists(m: &Member, room: &str, author: &str, handle: &str) -> bool {
+    let (ok, out, _) = m.vox(&["room", "board", room, "--json"], None);
+    ok && serde_json::from_str::<serde_json::Value>(out.trim()).is_ok_and(|board| {
+        board["participants"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["author"] == author && row["session"] == handle)
+        })
+    })
+}
+
+/// Private Session ids are never public routing aliases, even with Drive. The node and its
+/// explicitly announced public participant remain addressable without Drive.
+///
+/// Addressability is judged from what the member itself holds: its participation fold lists a
+/// participant only through a public row it has (`history.rs`, `Query::Participants` reads the
+/// rendered witnesses), and consent is forward-only, so a member whose Read came after the
+/// participant's first announcement holds no witness of it. For such a member the owner speaks
+/// publicly again as the same Session once that Read is ready — the receipt names the same opaque
+/// handle (`public_participant::for_public_action` keeps one binding per room and Session) — and
+/// the member must read it and list the handle in its own table before the addressability
+/// assertion below; a table that never shows it cannot measure that assertion.
+fn session_target(member: &Member, owner: &Member, room: &str, public_target: &str) {
     let target = format!("{}/{SESSION}", owner.fp);
     let (ok, out, err) = member.vox(
         &[
@@ -504,68 +527,249 @@ fn session_target(member: &Member, owner: &Member, room: &str, allowed: bool) {
         ],
         None,
     );
-    if allowed {
-        assert!(
-            ok,
-            "PRODUCT: current driver could not address the Session: {out}{err}"
-        );
-    } else {
-        // A Session it does not list is unknown to it; one it lists without drive is one it
-        // cannot read. Either way it is refused, and its node is addressable.
-        let said = format!("{out}{err}");
-        assert!(
-            !ok && (said.contains("no Session in this room is named")
-                || said.contains("this node cannot read that Session")),
-            "PRODUCT: member without current drive must be refused the retained Session target: {said}"
-        );
-        let (ok, out, err) = member.vox(
-            &["room", "post", room, "--to", &owner.fp, "node-target-proof"],
+    let unknown = format!("{}/{UNKNOWN_SESSION}", owner.fp);
+    let control = member.vox(
+        &[
+            "room",
+            "post",
+            room,
+            "--to",
+            &unknown,
+            "session-target-proof",
+        ],
+        None,
+    );
+    assert!(
+        !ok && !control.0 && err.contains("unknown public participant in this room"),
+        "PRODUCT: private and unknown Session ids must both be unknown public targets: {out}{err}; {control:?}"
+    );
+    assert_eq!(
+        (
+            out.replace(SESSION, "<session>"),
+            err.replace(SESSION, "<session>")
+        ),
+        (
+            control.1.replace(UNKNOWN_SESSION, "<session>"),
+            control.2.replace(UNKNOWN_SESSION, "<session>"),
+        ),
+        "PRODUCT: private Session target differs from the unknown-id control"
+    );
+    let (ok, out, err) = member.vox(
+        &["room", "post", room, "--to", &owner.fp, "node-target-proof"],
+        None,
+    );
+    assert!(
+        ok,
+        "PRODUCT: member could not address the node independently of Drive: {out}{err}"
+    );
+    let handle = public_target
+        .rsplit_once('/')
+        .map_or(public_target, |(_, handle)| handle);
+    if !board_lists(member, room, &owner.fp, handle) {
+        let (ok, out, err) = owner.vox(
+            &[
+                "room",
+                "post",
+                room,
+                "--session",
+                SESSION,
+                "--json",
+                PUBLIC_WITNESS,
+            ],
             None,
         );
         assert!(
             ok,
-            "PRODUCT: read-only member could not address the node: {out}{err}"
+            "APPARATUS (staging): {} could not speak publicly from her Session: {out}{err}",
+            owner.name
         );
-    }
-}
-
-/// What a member that has lost drive is shown of alice's Session: at most the row it listed while
-/// it had drive, `can_drive` false (ADR-029 CL-3, SC-3), and its private queries refuse (manual,
-/// Sessions: "When Drive is taken back … CLI private queries refuse"); what it read before stays
-/// only where it copied it. `also` names fields that may have changed since, as whether the
-/// Session is open or ended, which every member may see (SC-3).
-fn shown_only_its_row(
-    member: &Member,
-    room: &str,
-    held: &serde_json::Value,
-    when: &str,
-    also: &[&str],
-) {
-    let without_drive = |row: &serde_json::Value| {
-        let mut row = row.clone();
-        let fields = row
-            .as_object_mut()
-            .expect("PRODUCT: a Session listing row is not an object");
-        for field in std::iter::once(&"can_drive").chain(also) {
-            fields.remove(*field);
-        }
-        row
-    };
-    if let Some(row) = session_row(member, room) {
+        let receipt: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("PRODUCT: public post receipt is not JSON: {out}; {e}"));
+        assert_eq!(
+            receipt["session"].as_str(),
+            Some(handle),
+            "PRODUCT: the same Session's later public post named another participant: {receipt}"
+        );
         assert!(
-            row["can_drive"] == false && without_drive(&row) == without_drive(held),
-            "PRODUCT: {when}, {}'s `vox room sessions --json` may show alice's Session only as \
-             the row it held, with can_drive false: held {held}, shown {row}",
+            until(Duration::from_secs(60), || {
+                member.reads(room, PUBLIC_WITNESS) && board_lists(member, room, &owner.fp, handle)
+            }),
+            "CANNOT MEASURE: {}'s public read or participation table never showed {}'s public \
+             handle {handle}, though it posted publicly as it after {}'s Read was ready",
+            member.name,
+            owner.name,
             member.name
         );
     }
-    let (ok, out, err) = member.vox(&["room", "session", room, SESSION, "--json"], None);
     assert!(
-        !ok && err.contains("this node cannot read that Session"),
-        "PRODUCT: {when}, {}'s `vox room session` must be refused with `this node cannot read \
-         that Session`: it printed {out}{err}",
+        until(Duration::from_secs(60), || {
+            member.vox(
+                &[
+                    "room",
+                    "post",
+                    room,
+                    "--to",
+                    public_target,
+                    "public-participant-target-proof",
+                ],
+                None,
+            )
+            .0
+        }),
+        "PRODUCT: {} could not address {public_target}, the explicitly participating public handle, independently of Drive",
         member.name
     );
+}
+
+/// Withdrawal hides even retained metadata. Each private query/action is compared with the
+/// same command under an unknown id; only the supplied id's diagnostic echo is normalized. A
+/// human read or an action refuses an unknown id by name; a raw read of one prints no record and
+/// says only that coverage is unknown — the hidden id must answer exactly as that, status apart.
+#[allow(clippy::too_many_arguments)] // One real-binary privacy journey carries its matching unknown and positive controls.
+fn hidden_like_unknown(
+    rt: &tokio::runtime::Runtime,
+    member: &Member,
+    owner: &Member,
+    channel: [u8; 32],
+    room: &str,
+    when: &str,
+    file: &Path,
+    positive: Option<(&Member, &str)>,
+) {
+    if let Some((driver, text)) = positive {
+        assert!(
+            until(Duration::from_secs(60), || {
+                can_drive(driver, room) == Some(true)
+                    && opened(driver, room).iter().any(|line| line == text)
+            }),
+            "PRODUCT: {when}, the independent current driver lost the positive-control content"
+        );
+    }
+    assert_eq!(
+        can_drive(owner, room),
+        Some(true),
+        "PRODUCT: {when}, the authorized owner lost the positive-control Session"
+    );
+    let (ok, positive, err) = owner.vox(&["room", "session", room, SESSION, "--json"], None);
+    assert!(
+        ok && positive.contains(PRIVACY_OCCURRENCE),
+        "PRODUCT: {when}, the authorized owner lost the same private request occurrence: {positive}{err}"
+    );
+    assert!(
+        session_row(member, room).is_none(),
+        "PRODUCT: {when}, {} still lists Alice's hidden Session",
+        member.name
+    );
+    // Bypass CLI selection too: the daemon's exact-id APIs must themselves hide the row,
+    // both with an explicit author and with room-wide exact-id selection.
+    let author = vox_core::node::link::b32_decode(&owner.fp, "fingerprint")
+        .expect("APPARATUS: staged owner's fingerprint");
+    for session in [SESSION, UNKNOWN_SESSION] {
+        for request in [
+            Request::SessionLookup {
+                channel_id: channel,
+                node: author,
+                id: session.to_owned(),
+            },
+            Request::SessionSelectExact {
+                channel_id: channel,
+                node: Some(author),
+                id: session.to_owned(),
+            },
+            Request::SessionSelectExact {
+                channel_id: channel,
+                node: None,
+                id: session.to_owned(),
+            },
+        ] {
+            match rt.block_on(member.socket(rt).request(&request)) {
+                Ok(Frame::SessionsPage {
+                    sessions,
+                    summaries,
+                    more: false,
+                    ..
+                }) if sessions.is_empty() && summaries.is_empty() => {}
+                other => panic!(
+                    "PRODUCT: {when}, {}'s exact-id daemon query disclosed {session:?}: {other:?}",
+                    member.name
+                ),
+            }
+        }
+    }
+    let file = file.to_str().expect("APPARATUS: UTF-8 staged file path");
+    for options in [
+        vec!["--json"],
+        vec!["--raw", "--json"],
+        vec!["--say", "must not reach a hidden Session"],
+        vec!["--interrupt"],
+        vec!["--stop"],
+        vec!["--slash", "/compact"],
+        vec!["--file", file, "--note", "must not reach a hidden Session"],
+        vec!["--approve", "privacy-approval", PRIVACY_OCCURRENCE],
+        vec![
+            "--reject",
+            "privacy-approval",
+            PRIVACY_OCCURRENCE,
+            "not now",
+        ],
+        vec![
+            "--answer",
+            "privacy-question",
+            PRIVACY_OCCURRENCE,
+            "choice=blue",
+        ],
+    ] {
+        let query = |session| {
+            let mut args = vec!["room", "session", room, session];
+            args.extend(options.iter().copied());
+            let output = vox_cmd(&member.data)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("APPARATUS: run private-query comparison");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let hidden = query(SESSION);
+        let unknown = query(UNKNOWN_SESSION);
+        if options.first() == Some(&"--raw") {
+            // A raw read of an unknown id is not an error: the CLI prints no record and says only
+            // that coverage is unknown. The hidden id gets exactly that — no record, and the
+            // status and words compared below; its exit code is not pinned.
+            assert!(
+                hidden.1.is_empty() && unknown.1.is_empty(),
+                "PRODUCT: {when}, {}'s {options:?} printed records: hidden {hidden:?}; unknown \
+                 {unknown:?}",
+                member.name
+            );
+        } else {
+            assert!(
+                hidden.0.is_some_and(|code| code != 0)
+                    && unknown.0.is_some_and(|code| code != 0)
+                    && unknown.2.contains("no Session in this room is named"),
+                "PRODUCT: {when}, {}'s {options:?} must give the unknown-id answer: \
+                 hidden {hidden:?}; unknown {unknown:?}",
+                member.name
+            );
+        }
+        assert_eq!(
+            (
+                hidden.0,
+                hidden.1.replace(SESSION, "<session>"),
+                hidden.2.replace(SESSION, "<session>"),
+            ),
+            (
+                unknown.0,
+                unknown.1.replace(UNKNOWN_SESSION, "<session>"),
+                unknown.2.replace(UNKNOWN_SESSION, "<session>"),
+            ),
+            "PRODUCT: {when}, {}'s {options:?} disclosed hidden Session existence",
+            member.name
+        );
+    }
 }
 
 /// One reply of alice's Session, in the harnesses' activity format.
@@ -739,7 +943,20 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
          {timeline_bob}\ncarol's read: {timeline_carol}"
     );
     assert_no_lifecycle(&carol, &room, SESSION);
-    private_wire_refused(&mut carol, &[&alice, &bob], id, &spec);
+    // Carol never had Drive, so the owner's answer to her bare revision-3 ask is its coded reset;
+    // bob, the one holder so far, is the entitled member the same asks serve (and, offline for
+    // that, cannot also be the relay here: a relay's refusal of a member without Drive is
+    // attributed from claim 6 on, where a second holder exists).
+    private_wire_refused(
+        &mut carol,
+        Some(&mut bob),
+        &alice,
+        &[&alice],
+        id,
+        &room,
+        &spec,
+        Standing::NeverHeld,
+    );
     assert_no_lifecycle(&carol, &room, SESSION);
     assert_eq!(
         can_drive(&carol, &room),
@@ -752,8 +969,36 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         Some(true),
         "PRODUCT: the owner must still discover its own Session without a remote drive grant"
     );
-    session_target(&bob, &alice, &room, true);
-    session_target(&carol, &alice, &room, false);
+    // A private hook is not public participation. Alice deliberately speaks as this Session;
+    // use the opaque participant handle the shipped post receipt actually returns.
+    let (ok, out, err) = alice.vox(
+        &[
+            "room",
+            "post",
+            &room,
+            "--session",
+            SESSION,
+            "--json",
+            "public-participant-routing-proof",
+        ],
+        None,
+    );
+    assert!(
+        ok,
+        "PRODUCT: Alice could not participate publicly from her Session: {out}{err}"
+    );
+    let receipt: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|e| panic!("PRODUCT: public post receipt is not JSON: {out}; {e}"));
+    let handle = receipt["session"]
+        .as_str()
+        .expect("PRODUCT: public post receipt omitted its participant handle");
+    assert!(
+        handle.starts_with("ph-") && handle != SESSION,
+        "PRODUCT: public participation must carry an opaque handle, not its private Session id: {receipt}"
+    );
+    let public_target = format!("{}/{handle}", alice.fp);
+    session_target(&bob, &alice, &room, &public_target);
+    session_target(&carol, &alice, &room, &public_target);
 
     // ---- claim 3: alice's session sends a file out of its Session; it reaches bob alone ----
     let file = tmp.path().join("for-drive.bin");
@@ -940,10 +1185,41 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
 
     // ---- claim 2: alice downgrades bob to read; her Session's later entries are not his ----
-    // His row as he lists it while he has drive: after the downgrade he may be shown only this,
-    // with `can_drive` false (ADR-029 CL-3, SC-3).
-    let bob_row_before = session_row(&bob, &room)
-        .expect("PRODUCT: bob, whom alice trusts with drive, no longer lists her Session");
+    // Real private requests establish a visible occurrence before withdrawal. The denied
+    // action probes below name those same requests, never parser-invalid placeholders.
+    for (kind, reference) in [
+        ("approval", "privacy-approval"),
+        ("question", "privacy-question"),
+    ] {
+        append_body(
+            &rt,
+            &alice,
+            id,
+            SESSION,
+            serde_json::json!({
+                "v": 1, "session": SESSION, "kind": kind, "ref": reference,
+                "occurrence": PRIVACY_OCCURRENCE, "tool": "Bash", "summary": "privacy control",
+                "input": "true", "questions": [{"question": "Choose", "header": "choice",
+                    "options": [{"label": "blue", "description": "blue"}]}],
+            }),
+        );
+    }
+    assert!(
+        until(Duration::from_secs(60), || {
+            let (ok, out, _) = bob.vox(&["room", "session", &room, SESSION, "--json"], None);
+            ok && out
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["occurrence"] == PRIVACY_OCCURRENCE && line["waiting"] == true)
+                .count()
+                == 2
+        }),
+        "PRODUCT: current driver did not read both private request occurrences before withdrawal"
+    );
+    assert!(
+        session_row(&bob, &room).is_some(),
+        "PRODUCT: current driver lost the visible Session before withdrawal"
+    );
     let (ok, o, e) = alice.vox(
         &[
             "trust",
@@ -987,7 +1263,21 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "PRODUCT: after alice downgraded bob to read, he must open none of the Session entries \
          written afterwards: he opened {bob_now:?}"
     );
-    shown_only_its_row(&bob, &room, &bob_row_before, "after the downgrade", &[]);
+    hidden_like_unknown(
+        &rt,
+        &bob,
+        &alice,
+        id,
+        &room,
+        "after the downgrade",
+        &file,
+        None,
+    );
+    let (ok, shown, err) = alice.vox(&["room", "session", &room, SESSION, "--json"], None);
+    assert!(
+        ok && shown.contains(PRIVACY_OCCURRENCE),
+        "PRODUCT: the authorized owner lost the same request occurrence at the withdrawal heads: {shown}{err}"
+    );
     assert!(
         before
             .iter()
@@ -997,7 +1287,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
     assert_no_lifecycle(&bob, &room, SESSION);
 
-    session_target(&bob, &alice, &room, false);
+    session_target(&bob, &alice, &room, &public_target);
     assert_eq!(
         can_drive(&alice, &room),
         Some(true),
@@ -1139,10 +1429,30 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         Some(true),
         "PRODUCT: Carol's late grant did not make the ongoing Session driveable"
     );
-    // Carol demonstrably holds the new ciphertext now. Bob cannot get it from her or its owner.
-    private_wire_refused(&mut bob, &[&alice, &carol], id, &spec);
-    shown_only_its_row(&bob, &room, &bob_row_before, "after his restart", &[]);
-    session_target(&bob, &alice, &room, false);
+    // Carol demonstrably holds the new ciphertext now. Bob cannot get it from its owner: she,
+    // the one holder now, is the entitled member the same asks serve (and, offline for that,
+    // cannot be the relay here; dave is, below).
+    private_wire_refused(
+        &mut bob,
+        Some(&mut carol),
+        &alice,
+        &[&alice],
+        id,
+        &room,
+        &spec,
+        Standing::Lost,
+    );
+    hidden_like_unknown(
+        &rt,
+        &bob,
+        &alice,
+        id,
+        &room,
+        "after his restart",
+        &file,
+        Some((&carol, late)),
+    );
+    session_target(&bob, &alice, &room, &public_target);
 
     // A fourth member joins the already-running Session with drive. Its room admission and
     // later regrant each begin a new readable interval; neither releases earlier ciphertext.
@@ -1168,10 +1478,31 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             == Some(true)),
         "PRODUCT: late member with drive did not discover the ongoing Session"
     );
-    private_wire_refused(&mut dave, &[&alice, &carol], id, &spec);
+    private_wire_refused(
+        &mut dave,
+        None,
+        &alice,
+        &[&alice, &carol],
+        id,
+        &room,
+        &spec,
+        Standing::Holds,
+    );
     assert!(
         opened(&dave, &room).is_empty(),
         "PRODUCT: late member read pre-admission Session history"
+    );
+    // Bob, still without Drive, is refused by the owner and by the relay for the very asks that
+    // serve dave, whom alice trusts with drive now.
+    private_wire_refused(
+        &mut bob,
+        Some(&mut dave),
+        &alice,
+        &[&alice, &carol],
+        id,
+        &room,
+        &spec,
+        Standing::Lost,
     );
 
     let append = |seq, text: &str| {
@@ -1194,8 +1525,10 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "PRODUCT: late member must read only its post-admission step; got {:?}",
         opened(&dave, &room)
     );
-    let dave_row_before = session_row(&dave, &room)
-        .expect("PRODUCT: dave, whom alice trusts with drive, does not list her Session");
+    assert!(
+        session_row(&dave, &room).is_some(),
+        "PRODUCT: dave, whom alice trusts with drive, does not list her Session"
+    );
     let dave_opening_before = listed_opening(&rt, &dave, id)
         .expect("PRODUCT: dave, whom alice trusts with drive, has no opening of her Session");
     let (ok, o, e) = alice.vox(
@@ -1228,12 +1561,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         posts_until_read(&alice, &dave, &room, "AFTER-LATE-MEMBER-REVOKE"),
         "APPARATUS: revoked late member never read its ordinary control post"
     );
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &dave,
+        &alice,
+        id,
         &room,
-        &dave_row_before,
         "after his drive was revoked",
-        &[],
+        &file,
+        Some((&carol, absent)),
     );
 
     let (ok, o, e) = alice.vox(
@@ -1255,7 +1591,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             == Some(true)),
         "PRODUCT: regranted member did not regain its ongoing Session"
     );
-    session_target(&dave, &alice, &room, true);
+    session_target(&dave, &alice, &room, &public_target);
     // The relay has the missed step. The regranted member asks both it and the owner before
     // any new step is written: neither may backfill even encrypted earlier records. A regrant
     // begins a new readable interval with its own opening record; the probe's allowed set is
@@ -1267,7 +1603,16 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             .is_some_and(|opening| opening != dave_opening_before)),
         "APPARATUS (staging): dave's node never listed the opening of his regranted interval"
     );
-    private_wire_refused(&mut dave, &[&alice, &carol], id, &spec);
+    private_wire_refused(
+        &mut dave,
+        None,
+        &alice,
+        &[&alice, &carol],
+        id,
+        &room,
+        &spec,
+        Standing::Holds,
+    );
     let regranted = "AFTER-LATE-MEMBER-REGRANT";
     append(103, regranted);
     assert!(
@@ -1291,12 +1636,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
             member.name
         );
     }
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &bob,
+        &alice,
+        id,
         &room,
-        &bob_row_before,
         "after another member's join and regrant",
-        &[],
+        &file,
+        Some((&dave, regranted)),
     );
     // End through the real harness hook. Dave and Carol still have drive; Bob no longer does.
     let (ok, out, err) = alice.vox_with(
@@ -1316,12 +1664,15 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         "APPARATUS: revoked reader did not read the end's ordinary control message"
     );
     assert_no_lifecycle(&bob, &room, SESSION);
-    shown_only_its_row(
+    hidden_like_unknown(
+        &rt,
         &bob,
+        &alice,
+        id,
         &room,
-        &bob_row_before,
         "after the Session ended",
-        &["open", "ended_millis"],
+        &file,
+        Some((&dave, regranted)),
     );
     // A new grant after the end receives retained lifecycle state, never the missed steps.
     let (ok, out, err) = alice.vox(
@@ -1349,26 +1700,72 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
         before,
         "PRODUCT: granting access to an ended Session backfilled its activity"
     );
-    private_wire_refused(&mut bob, &[&alice, &carol], id, &spec);
-    // Stop/reopen Dave's own store using the existing probe cleanup without requesting history.
-    private_wire_refused(&mut dave, &[], id, &spec);
+    // The copies that grant wrote inside it — the opening and the end — leave the Session ended
+    // for the author and for the driver who held it through the end: a copied opening neither
+    // reopens it nor moves it back among the open ones.
+    for m in [&alice, &dave] {
+        assert_eq!(
+            session_state(m, &room, SESSION),
+            Some(false),
+            "PRODUCT: {} lists the ended Session otherwise after its lifecycle was copied for a \
+             later grant",
+            m.name
+        );
+    }
+    private_wire_refused(
+        &mut bob,
+        None,
+        &alice,
+        &[&alice, &carol],
+        id,
+        &room,
+        &spec,
+        Standing::Holds,
+    );
+    // Stop/reopen Dave's own store, without asking anything.
+    restart(&mut dave, &spec, &tmp.path().join("dave.reopen.daemon.err"));
     assert_eq!(
         session_state(&dave, &room, SESSION),
         Some(false),
         "PRODUCT: driver lost the sealed end after reopening its own data root"
     );
+    // The same Session id opens again, through the harness's own prompt hook: it is open again
+    // for the author, for the driver who held it through the end and for the driver granted after
+    // it — the earlier end is current for none of them.
+    let (ok, out, err) = alice.vox_with(
+        &["agent", "hook", "--node", "default", "--room", &room],
+        Some(&format!(
+            r#"{{"session_id":"{SESSION}","hook_event_name":"UserPromptSubmit","cwd":"/tmp","transcript_path":"/tmp/t.jsonl","prompt":"open again after the sealed end"}}"#
+        )),
+        &[("CLAUDE_CODE_ENTRYPOINT", "cli")],
+    );
+    assert!(
+        ok,
+        "PRODUCT: the real UserPromptSubmit hook could not open the ended Session again: {out}{err}"
+    );
+    for m in [&alice, &dave, &bob] {
+        assert!(
+            until(Duration::from_secs(60), || session_state(m, &room, SESSION)
+                == Some(true)),
+            "PRODUCT: {} did not see the same Session open again after its end",
+            m.name
+        );
+    }
 }
 
 fn session_state(member: &Member, room: &str, session: &str) -> Option<bool> {
     let (ok, out, err) = member.vox(&["room", "sessions", room, "--json"], None);
     assert!(ok, "PRODUCT: Session listing failed: {out}{err}");
+    // A genuine reopen lists the ended instance and the new one under the same Session id;
+    // the newest instance is the Session's state now.
     out.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
             serde_json::from_str::<serde_json::Value>(line)
                 .unwrap_or_else(|e| panic!("PRODUCT: malformed Session listing: {line}; {e}"))
         })
-        .find(|row| row["id"] == session)
+        .filter(|row| row["id"] == session)
+        .max_by_key(|row| row["opened_millis"].as_u64().unwrap_or(0))
         .map(|row| {
             row["open"]
                 .as_bool()
@@ -1384,7 +1781,7 @@ fn assert_no_lifecycle(member: &Member, room: &str, session: &str) {
         ok,
         "PRODUCT: member could not read its own room data: {out}{err}"
     );
-    // A legitimate room message may address this Session by ID. Only a lifecycle envelope
+    // Ordinary chat can mention a private Session id as prose. Only a lifecycle envelope
     // exposes its opening/end metadata; matching the ID anywhere would misclassify that chat.
     for line in out.lines().filter(|line| !line.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)
@@ -1406,277 +1803,726 @@ fn assert_no_lifecycle(member: &Member, room: &str, session: &str) {
     }
 }
 
-/// An authenticated member asks the actual owner and an actual holder for
-/// their private wire pages. A fresh grant may return only exact lifecycle record hashes the
-/// shipped daemon reports; every older step ciphertext remains forbidden. Verdicts come from
-/// real daemon responses, not store data.
-fn private_wire_refused(member: &mut Member, holders: &[&Member], room: [u8; 32], anchor: &str) {
-    use vox_core::cbor::{Decoder, Encoder};
+/// The revision of the private exchange this proof speaks (`sessionstream::scoped`, whose codec
+/// is crate-private there): its asks and pages are encoded and read here, byte for byte.
+const SCOPED_VERSION: u64 = 3;
+const SCOPED_PAGE_MAX: usize = 4 * 1024 * 1024;
+
+/// The public room facts every revision-3 ask of this proof names: the room, its epoch as
+/// `vox status --json` reports it, and alice as the author.
+#[derive(Clone, Copy)]
+struct ScopedRoom {
+    id: [u8; 32],
+    epoch: u64,
+    owner: [u8; 32],
+}
+
+/// One revision-3 ask (`scoped::Ask::wire`), canonically encoded and of one shape for every
+/// sender: no known revision (`policy` 0, the bare permission probe `prepare_ask` sends for a
+/// member with no stored policy) and no receipt, offer or unopenable report, so a member without
+/// Drive sends exactly what a holder sends.
+#[derive(Clone, Copy, Debug)]
+enum ScopedAsk {
+    /// Permission alone: a holder is answered the author's Current state, a former holder his
+    /// own Denial.
+    Policy,
+    /// The newest page of the sender's own readable interval.
+    Newest,
+    /// The newest page of the sender's interval strictly before one record position, as
+    /// `Coordinate::put` names it: the room's epoch, a generation, an iteration. (`Exact` asks
+    /// need the coordinates of records this proof cannot read — a record's wire is crate-private
+    /// and a page's continuation is sealed — so the floor is read with `Before` alone.)
+    Before { generation: u64, iteration: u64 },
+}
+
+impl ScopedAsk {
+    fn wire(self, room: ScopedRoom) -> Vec<u8> {
+        use vox_core::cbor::Encoder;
+        // Alice created the room and never left it, so her current membership starts at her
+        // feed's first position (`ChannelState::admission`); every State she serves names it.
+        const OWNER_MEMBERSHIP: u64 = 0;
+        let mut e = Encoder::new();
+        e.array(10)
+            .uint(SCOPED_VERSION)
+            .bytes(&room.id)
+            .uint(room.epoch)
+            .bytes(&room.owner)
+            .uint(OWNER_MEMBERSHIP)
+            .uint(0);
+        match self {
+            Self::Policy => {
+                e.array(1).uint(0);
+            }
+            Self::Newest => {
+                e.array(1).uint(2);
+            }
+            Self::Before {
+                generation,
+                iteration,
+            } => {
+                e.array(2)
+                    .uint(4)
+                    .array(3)
+                    .uint(room.epoch)
+                    .uint(generation)
+                    .uint(iteration);
+            }
+        }
+        e.array(0).bytes(&[]).array(0);
+        e.finish()
+    }
+}
+
+/// One holder's grant as the State names it (`private_policy::Grant`): the record position the
+/// holder's readable interval starts at. Every record a page serves that holder is at or after
+/// it (`VerifiedControl::permits`); one before it is the floor this proof reads.
+#[derive(Clone, Copy, Debug)]
+struct ScopedGrant {
+    generation: u64,
+    iteration: u64,
+}
+
+/// The one policy control a revision-3 page carries (`private_policy::Control::wire`): enough of
+/// it to tell the author's Current state from a recipient's own Denial, and to read each holder's
+/// grant. Its composite signature is not verified here: over the owner's own channel the
+/// connection names its signer, while a relay's page carries the author's original control as
+/// the relay holds it — from a relay this shows what the relay serves, not who signed.
+#[derive(Debug)]
+enum ScopedControl {
+    /// The author's Current state: the membership it names for alice, and each member it holds
+    /// with that member's grant.
+    State {
+        author_membership: u64,
+        holders: Vec<([u8; 32], ScopedGrant)>,
+    },
+    /// A recipient's own Denial: whom it denies.
+    Denial { recipient: [u8; 32] },
+}
+
+/// What this proof reads of a revision-3 page (`scoped::Page::wire`): its policy control and its
+/// records' hashes. Deliveries, floors, the head, sources, the continuation and the signature are
+/// not decoded.
+#[derive(Debug)]
+struct ScopedPage {
+    control: ScopedControl,
+    records: Vec<[u8; 32]>,
+}
+
+impl ScopedPage {
+    /// The grant the State gives `who`, if this is a State that holds `who`.
+    fn grant(&self, who: [u8; 32]) -> Option<ScopedGrant> {
+        match &self.control {
+            ScopedControl::State { holders, .. } => holders
+                .iter()
+                .find(|(recipient, _)| *recipient == who)
+                .map(|(_, grant)| *grant),
+            ScopedControl::Denial { .. } => None,
+        }
+    }
+}
+
+fn digest32(d: &mut vox_core::cbor::Decoder<'_>, what: &str) -> [u8; 32] {
+    d.bytes().expect(what).try_into().expect(what)
+}
+
+fn scoped_control(wire: &[u8], room: ScopedRoom) -> ScopedControl {
+    use vox_core::cbor::Decoder;
+    let mut envelope = Decoder::new(wire);
+    assert_eq!(
+        envelope.array().expect("PRODUCT: control envelope"),
+        2,
+        "PRODUCT: a page's policy control is not a signed envelope"
+    );
+    let body = envelope.bytes().expect("PRODUCT: control body").to_vec();
+    let signature = envelope.bytes().expect("PRODUCT: control signature");
+    assert!(
+        !signature.is_empty(),
+        "PRODUCT: a page's policy control is unsigned"
+    );
+    let mut d = Decoder::new(&body);
+    let fields = d.array().expect("PRODUCT: control fields");
+    assert_eq!(
+        d.uint().expect("PRODUCT: control body version"),
+        1,
+        "PRODUCT: unknown private control body version"
+    );
+    let kind = d.uint().expect("PRODUCT: control kind");
+    assert_eq!(
+        digest32(&mut d, "PRODUCT: control room"),
+        room.id,
+        "PRODUCT: a page's policy control names another room"
+    );
+    assert_eq!(
+        digest32(&mut d, "PRODUCT: control author"),
+        room.owner,
+        "PRODUCT: a page's policy control names another author"
+    );
+    assert_eq!(
+        d.uint().expect("PRODUCT: control epoch"),
+        room.epoch,
+        "PRODUCT: a page's policy control names another epoch"
+    );
+    let author_membership = d.uint().expect("PRODUCT: control author membership");
+    d.uint().expect("PRODUCT: control revision");
+    match (kind, fields) {
+        (0, 12) => {
+            for _ in 0..4 {
+                d.uint().expect("PRODUCT: State position");
+            }
+            let holders = (0..d.array().expect("PRODUCT: State holders"))
+                .map(|_| {
+                    assert_eq!(
+                        d.array().expect("PRODUCT: State grant"),
+                        4,
+                        "PRODUCT: malformed State grant"
+                    );
+                    let recipient = digest32(&mut d, "PRODUCT: State holder");
+                    d.uint().expect("PRODUCT: State grant membership");
+                    let generation = d.uint().expect("PRODUCT: State grant start generation");
+                    let iteration = d.uint().expect("PRODUCT: State grant start iteration");
+                    (
+                        recipient,
+                        ScopedGrant {
+                            generation,
+                            iteration,
+                        },
+                    )
+                })
+                .collect();
+            ScopedControl::State {
+                author_membership,
+                holders,
+            }
+        }
+        (1, 9) => {
+            let recipient = digest32(&mut d, "PRODUCT: Denial recipient");
+            d.uint().expect("PRODUCT: Denial membership");
+            ScopedControl::Denial { recipient }
+        }
+        (kind, fields) => panic!(
+            "PRODUCT: a revision-3 page carried a private control of kind {kind} with {fields} \
+             fields, where the author's State or the asker's own Denial belongs"
+        ),
+    }
+}
+
+fn scoped_page(bytes: &[u8], room: ScopedRoom) -> ScopedPage {
+    use vox_core::cbor::Decoder;
+    let mut d = Decoder::new(bytes);
+    assert_eq!(
+        d.array().expect("PRODUCT: revision-3 page array"),
+        13,
+        "PRODUCT: malformed revision-3 page"
+    );
+    assert_eq!(
+        d.uint().expect("PRODUCT: revision-3 page version"),
+        SCOPED_VERSION,
+        "PRODUCT: wrong revision-3 page version"
+    );
+    assert_eq!(
+        digest32(&mut d, "PRODUCT: page room"),
+        room.id,
+        "PRODUCT: a revision-3 page names another room"
+    );
+    assert_eq!(
+        d.uint().expect("PRODUCT: page epoch"),
+        room.epoch,
+        "PRODUCT: a revision-3 page names another epoch"
+    );
+    assert_eq!(
+        digest32(&mut d, "PRODUCT: page author"),
+        room.owner,
+        "PRODUCT: a revision-3 page names another author"
+    );
+    let control = match d.bytes().expect("PRODUCT: page policy control") {
+        [] => panic!("PRODUCT: a served revision-3 page named no policy control"),
+        wire => scoped_control(wire, room),
+    };
+    for _ in 0..d.array().expect("PRODUCT: page deliveries") {
+        d.bytes().expect("PRODUCT: page Delivery control");
+    }
+    let records = (0..d.array().expect("PRODUCT: page records"))
+        .map(|_| vox_core::hash::sha256(d.bytes().expect("PRODUCT: page record")))
+        .collect();
+    ScopedPage { control, records }
+}
+
+/// One donor this proof asks: its name, its loopback address and its fingerprint.
+type Donor = (&'static str, std::net::SocketAddr, [u8; 32]);
+
+/// One revision-3 ask's outcome: a page, or the coded reset every refusal of a Session-stream
+/// ask is (`transport::streams::refuse`). A reset alone says nothing about why — an obsolete or
+/// malformed frame gets the same one — so a reset is read as a product's refusal of a member
+/// only where the same ask, byte for byte, served an entitled member.
+#[derive(Debug)]
+enum ScopedAnswer {
+    Page(ScopedPage),
+    Refused,
+}
+
+/// `endpoint`'s identity asks `donor` one revision-3 ask over a fresh authenticated connection.
+/// An `Err` is apparatus: the dial, the stream, or an answer that was neither a page nor a reset.
+fn scoped_pull(
+    rt: &tokio::runtime::Runtime,
+    endpoint: &vox_core::transport::quic::VoxEndpoint,
+    donor: &Donor,
+    room: ScopedRoom,
+    ask: ScopedAsk,
+) -> Result<ScopedAnswer, String> {
+    use vox_core::transport::framing::{read_frame, write_frame};
+    use vox_core::transport::streams::{open_typed, StreamKind};
+    rt.block_on(async {
+        let connection = endpoint
+            .connect(donor.1, donor.2, raw_sync::now())
+            .await
+            .map_err(|e| format!("dial: {e}"))?;
+        let (mut send, mut recv) = open_typed(&connection, StreamKind::Session)
+            .await
+            .map_err(|e| format!("open: {e}"))?;
+        write_frame(&mut send, &ask.wire(room))
+            .await
+            .map_err(|e| format!("ask: {e}"))?;
+        send.finish().map_err(|e| format!("finish: {e}"))?;
+        match read_frame(&mut recv, SCOPED_PAGE_MAX).await {
+            Ok(Some(bytes)) => Ok(ScopedAnswer::Page(scoped_page(&bytes, room))),
+            Ok(None) => Err("the donor closed the stream without an answer".to_owned()),
+            Err(vox_core::error::Error::PeerRefused(_)) => Ok(ScopedAnswer::Refused),
+            Err(e) => Err(format!("answer: {e}")),
+        }
+    })
+}
+
+/// Ask until `donor` answers `who` a page: the precondition of every refusal this proof reads,
+/// since a donor that kept resetting an entitled member would make the member's reset mean
+/// nothing. A minute of resets is CANNOT MEASURE, never a verdict about the member.
+fn scoped_served(
+    rt: &tokio::runtime::Runtime,
+    endpoint: &vox_core::transport::quic::VoxEndpoint,
+    who: &'static str,
+    donor: &Donor,
+    room: ScopedRoom,
+    ask: ScopedAsk,
+) -> ScopedPage {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match scoped_pull(rt, endpoint, donor, room, ask) {
+            Ok(ScopedAnswer::Page(page)) => return page,
+            Ok(ScopedAnswer::Refused) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Ok(ScopedAnswer::Refused) => panic!(
+                "CANNOT MEASURE: {} refused {who}, whom alice trusts with drive, the revision-3 \
+                 {ask:?} ask for a minute; a member's refusal after it would not be attributable",
+                donor.0
+            ),
+            Err(why) => panic!(
+                "APPARATUS: {who}'s revision-3 {ask:?} ask to {}: {why}",
+                donor.0
+            ),
+        }
+    }
+}
+
+/// The answer an entitled member's bare permission ask must get from a donor: alice's Current
+/// state, holding the member. Returns the member's grant as that State names it.
+fn scoped_state(
+    page: &ScopedPage,
+    who: &'static str,
+    who_fp: [u8; 32],
+    donor: &Donor,
+    what: &str,
+) -> ScopedGrant {
+    let ScopedControl::State {
+        author_membership, ..
+    } = &page.control
+    else {
+        panic!(
+            "CANNOT MEASURE: {} ({what}) answered {who}, whom alice trusts with drive, {:?}",
+            donor.0, page.control
+        );
+    };
+    assert_eq!(
+        *author_membership, 0,
+        "APPARATUS: the State {} served names alice's membership {author_membership}, not the 0 \
+         the asks do",
+        donor.0
+    );
+    let Some(grant) = page.grant(who_fp) else {
+        panic!(
+            "CANNOT MEASURE: {} ({what}) served {who} a State that does not hold him, though \
+             alice trusts him with drive",
+            donor.0
+        );
+    };
+    assert!(
+        page.records.is_empty(),
+        "PRODUCT: {} ({what}) answered a Policy ask with {} records",
+        donor.0,
+        page.records.len()
+    );
+    grant
+}
+
+/// How alice's node stands toward the member whose asks are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// Never trusted with Drive: nothing of his is on file, so the owner's answer to his bare
+    /// permission ask is the coded reset, as a relay's is.
+    NeverHeld,
+    /// Drive withdrawn: the owner answers his bare permission ask with his own Denial alone, and
+    /// a relay resets him.
+    Lost,
+    /// Drive held: the member is his own positive control, served a State and only records his
+    /// own node lists.
+    Holds,
+}
+
+/// The revision-3 private exchange at the wire, between `member`'s own identity (its daemon
+/// stopped, its profile unlocked with the passphrase a person types) and the scratch `donors`:
+/// the owner and the holders. Every ask is the same canonical bytes for every sender, and the
+/// donor's address and fingerprint come from its own `vox status`.
+///
+/// A member that holds Drive ([`Standing::Holds`]) is served: the owner's Current state must
+/// hold it, and every page it is served may hold only records its own node already lists (the
+/// lifecycle records `vox room sessions --json` names and the raw transcript's entries). Its
+/// grant's start is read from that State, and one ask is the page strictly before the position
+/// one above it: under the author's floor that holds at most the record at the start, so a
+/// record before the grant — which the member's node never lists — is PRODUCT. The newest page
+/// is read the same way.
+///
+/// A member without Drive is read against a positive control, `control`: a member alice trusts
+/// with Drive, taken offline the same way, whose identical asks must be served a State and a
+/// page by every donor first. Only then is the member's own outcome the product's: the owner
+/// answers a former holder his own Denial and nothing else (`Lost`), resets a never-holder
+/// (`NeverHeld`, which never has a Denial of its own), a relay resets either, and the Before and
+/// Newest asks are reset everywhere. Any other page to the member is PRODUCT. Verdicts come from
+/// the shipped daemons' answers alone; a donor that cannot serve the control makes the member's
+/// refusals CANNOT MEASURE.
+#[allow(clippy::too_many_arguments)] // One wire probe carries its member, control, owner and donors.
+fn private_wire_refused(
+    member: &mut Member,
+    mut control: Option<&mut Member>,
+    owner: &Member,
+    donors: &[&Member],
+    id: [u8; 32],
+    room: &str,
+    anchor: &str,
+    standing: Standing,
+) {
+    use vox_core::atrest::vault::VaultRootSigner;
     use vox_core::node::link::b32_decode;
     use vox_core::node::paths::Paths;
     use vox_core::node::profile::Profile;
-    use vox_core::transport::framing::{read_frame, write_frame};
     use vox_core::transport::quic::VoxEndpoint;
-    use vox_core::transport::streams::{open_typed, StreamKind};
 
-    let targets: Vec<_> = holders
+    /// `m`'s own identity as a raw peer: its daemon stops (the profile lock is its), its profile
+    /// unlocks with the passphrase a person types; it is started again when this probe ends.
+    fn offline(
+        m: &mut Member,
+    ) -> (
+        Profile,
+        std::sync::Arc<VaultRootSigner>,
+        &'static str,
+        [u8; 32],
+    ) {
+        drop(m._daemon.take());
+        let paths = Paths::resolve("default", Some(&m.data), Some(&m.data.join("cfg")))
+            .expect("APPARATUS: stopped scratch member paths");
+        let mut profile = Profile::open(paths).expect("APPARATUS: stopped scratch member opens");
+        profile
+            .unlock(ID_PASS.as_bytes())
+            .expect("APPARATUS: scratch member unlocks");
+        let signer = profile
+            .signer_arc()
+            .expect("APPARATUS: scratch member signs");
+        let fp = b32_decode(&m.fp, "peer").expect("APPARATUS: peer fingerprint");
+        (profile, signer, m.name, fp)
+    }
+
+    assert!(
+        standing == Standing::Holds || control.is_some(),
+        "APPARATUS: a member without Drive is read against an entitled positive control"
+    );
+    let owner_fp = b32_decode(&owner.fp, "owner").expect("APPARATUS: owner fingerprint");
+
+    // Before the member goes offline: what its own node holds of the Session, as a person's
+    // `vox` reads it, and the room's epoch its status reports.
+    let mut held = std::collections::BTreeSet::new();
+    if standing == Standing::Holds {
+        let listing = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("APPARATUS: lifecycle readback runtime");
+        {
+            let mut socket = member.socket(&listing);
+            let mut after = None;
+            loop {
+                match listing.block_on(socket.sessions_page(id, after)) {
+                    Ok(Frame::SessionsPage { sessions, more, .. }) => {
+                        let next = sessions.last().map(|s| s.opening);
+                        held.extend(
+                            sessions
+                                .into_iter()
+                                .filter(|s| s.can_drive)
+                                .flat_map(|s| std::iter::once(s.opening).chain(s.ended)),
+                        );
+                        if !more {
+                            break;
+                        }
+                        after = next;
+                    }
+                    other => panic!(
+                        "PRODUCT: daemon did not report its lifecycle record identities: {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+    held.extend(
+        session_inventory(member, room)
+            .into_iter()
+            .map(|entry| b32_decode(&entry, "entry").expect("PRODUCT: raw transcript entry hash")),
+    );
+    let scope = {
+        let (_, status, _) = member.vox(&["status", "--json"], None);
+        let status: serde_json::Value =
+            serde_json::from_str(status.trim()).expect("APPARATUS: member status JSON");
+        let epoch = status["rooms"]
+            .as_array()
+            .and_then(|rooms| {
+                rooms
+                    .iter()
+                    .find(|r| r["id"] == vox_core::node::link::b32_encode(&id))
+            })
+            .and_then(|r| r["epoch"].as_u64())
+            .unwrap_or_else(|| {
+                panic!(
+                    "APPARATUS: {}'s status names no epoch for the room",
+                    member.name
+                )
+            });
+        ScopedRoom {
+            id,
+            epoch,
+            owner: owner_fp,
+        }
+    };
+    let targets: Vec<Donor> = donors
         .iter()
         .map(|h| {
             let (_, status, _) = h.vox(&["status", "--json"], None);
             (
                 h.name,
-                ports::loopback_listen(&status).expect("APPARATUS: holder address"),
-                b32_decode(&h.fp, "private wire holder").expect("APPARATUS: holder fingerprint"),
+                ports::loopback_listen(&status).expect("APPARATUS: donor address"),
+                b32_decode(&h.fp, "donor").expect("APPARATUS: donor fingerprint"),
             )
         })
         .collect();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("APPARATUS: lifecycle readback runtime");
-    let mut allowed = std::collections::BTreeSet::new();
-    let mut socket = member.socket(&rt);
-    let mut after = None;
-    loop {
-        match rt.block_on(socket.sessions_page(room, after)) {
-            Ok(Frame::SessionsPage { sessions, more, .. }) => {
-                let next = sessions.last().map(|s| s.opening);
-                allowed.extend(
-                    sessions
-                        .into_iter()
-                        .filter(|s| s.can_drive)
-                        .flat_map(|s| std::iter::once(s.opening).chain(s.ended)),
-                );
-                if !more {
-                    break;
-                }
-                after = next;
-            }
-            other => {
-                panic!("PRODUCT: daemon did not report its lifecycle record identities: {other:?}")
-            }
-        }
-    }
-    drop(socket);
-    drop(rt);
-    drop(member._daemon.take());
-    let paths = Paths::resolve(
-        "default",
-        Some(&member.data),
-        Some(&member.data.join("cfg")),
-    )
-    .expect("APPARATUS: stopped scratch member paths");
-    let mut profile = Profile::open(paths).expect("APPARATUS: stopped scratch member opens");
-    profile
-        .unlock(ID_PASS.as_bytes())
-        .expect("APPARATUS: scratch member unlocks");
-    let signer = profile
-        .signer_arc()
-        .expect("APPARATUS: scratch member signs");
+    assert!(
+        targets.iter().any(|d| d.2 == owner_fp),
+        "APPARATUS: the owner is among the donors"
+    );
+
+    let (member_profile, member_signer, member_name, member_fp) = offline(member);
+    let control_offline = control.as_deref_mut().map(offline);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("APPARATUS: private wire peer runtime");
-    let endpoint = rt.block_on(async {
-        VoxEndpoint::bind(signer, "127.0.0.1:0".parse().unwrap())
-            .expect("APPARATUS: private wire peer binds")
-    });
-    // What this member keeps of each donor: the cursor its own asker saved
-    // (`SEG_PRIVATE_PULLS`, sealed with its room key): the donor incarnation it was told and the
-    // last position it read, a record that exists on that donor. An attacker asks with what it
-    // holds; a donor it was never told is asked under an incarnation it does not know.
-    let told: std::collections::BTreeMap<[u8; 32], ([u8; 32], u64)> = {
-        use vox_core::atrest::idfactor::SignatureIdentityFactor;
-        use vox_core::atrest::store::{open_segment, SegmentKind};
-        let store = profile.store();
-        let sek = store
-            .get_sek_wrap(&room)
-            .expect("APPARATUS: member room key reads")
-            .expect("APPARATUS: member room key")
-            .unwrap_sek(
-                &SignatureIdentityFactor::new(profile.signer().expect("APPARATUS: member signs")),
-                &room,
-                ROOM_PASS.as_bytes(),
-            )
-            .expect("APPARATUS: member room key unwraps");
-        let mut told = std::collections::BTreeMap::new();
-        if let Some(segment) = store
-            .get_segment(&room, SegmentKind::KeyMaterial, 23)
-            .expect("APPARATUS: member private pull cursor reads")
-        {
-            let bytes = open_segment(&sek, SegmentKind::KeyMaterial, 23, &segment)
-                .expect("APPARATUS: member private pull cursor opens");
-            let mut d = Decoder::new(&bytes);
-            d.array().expect("APPARATUS: private pull cursor");
-            d.uint().expect("APPARATUS: private pull cursor version");
-            d.bytes().expect("APPARATUS: own private incarnation");
-            d.bytes().expect("APPARATUS: private pull binding");
-            for _ in 0..d.array().expect("APPARATUS: private pull peers") {
-                d.array().expect("APPARATUS: private pull peer cursor");
-                let peer: [u8; 32] = d.bytes().expect("APPARATUS: donor").try_into().unwrap();
-                let incarnation: [u8; 32] = d
-                    .bytes()
-                    .expect("APPARATUS: donor incarnation")
-                    .try_into()
-                    .unwrap();
-                let position = d.uint().expect("APPARATUS: donor position");
-                told.insert(peer, (incarnation, position));
-            }
-        }
-        told
+    let bind = |signer: &std::sync::Arc<VaultRootSigner>| {
+        rt.block_on(async {
+            VoxEndpoint::bind(signer.clone(), "127.0.0.1:0".parse().unwrap())
+                .expect("APPARATUS: private wire peer binds")
+        })
     };
-    'holders: for (name, addr, fingerprint) in targets {
-        let connection = rt
-            .block_on(endpoint.connect(addr, fingerprint, raw_sync::now()))
-            .expect("APPARATUS: private wire peer connects to holder");
-        let (incarnation, saved) = told.get(&fingerprint).copied().unwrap_or(([0xA5; 32], 0));
-        if saved > 0 {
+    let member_endpoint = bind(&member_signer);
+    let control_endpoint = control_offline
+        .as_ref()
+        .map(|(_, signer, _, _)| bind(signer));
+
+    for donor in &targets {
+        let what = if donor.2 == owner_fp {
+            "the owner"
+        } else {
+            "a relay"
+        };
+        if standing == Standing::Holds {
+            let page = scoped_served(
+                &rt,
+                &member_endpoint,
+                member_name,
+                donor,
+                scope,
+                ScopedAsk::Policy,
+            );
+            let grant = scoped_state(&page, member_name, member_fp, donor, what);
+            // One position above the start of his own grant: a page strictly before it holds,
+            // under the author's floor, at most the record at that start, never one earlier.
+            let before = ScopedAsk::Before {
+                generation: grant.generation,
+                iteration: grant
+                    .iteration
+                    .checked_add(1)
+                    .expect("APPARATUS: a grant at u64::MAX"),
+            };
+            let page = scoped_served(&rt, &member_endpoint, member_name, donor, scope, before);
+            for hash in &page.records {
+                assert!(
+                    held.contains(hash),
+                    "PRODUCT: {} ({what}) served {member_name}, on his revision-3 Before ask \
+                     one position above his grant's start, a record his own node does not list: \
+                     ciphertext from before his grant",
+                    donor.0
+                );
+            }
             eprintln!(
-                "[proof] {} asks {name} at the position it saved for it, {saved}",
-                member.name
+                "[proof] {member_name} is served {} records by {} ({what}) on his revision-3 \
+                 Before ask one position above his grant's start ({}, {}), each one his own \
+                 node lists",
+                page.records.len(),
+                donor.0,
+                grant.generation,
+                grant.iteration
             );
-        }
-        let mut finished = false;
-        // The anchor the member saved (LiveTail serves only at an exact record that exists),
-        // then every window the current LiveTail names (`through`, the fixed 32 positions ending
-        // at it), positions 1 to 1024.
-        let throughs = (saved > 0)
-            .then_some(saved)
-            .into_iter()
-            .chain((1..=32u64).map(|window| window * 32));
-        for through in throughs {
-            // A holder that resets or stops the ask refuses it on purpose
-            // (`transport::streams::refuse`) and serves nothing on it: no record outside the
-            // member's grant. The pages it answered before the refusal were judged as they came.
-            let refused = |e: vox_core::error::Error, what: &str| match e {
-                vox_core::error::Error::PeerRefused(code) => code,
-                e => panic!("{what}: {e:?}"),
-            };
-            let page = rt.block_on(async {
-                let (mut send, mut recv) = open_typed(&connection, StreamKind::Session)
-                    .await
-                    .map_err(|e| refused(e, "APPARATUS: private wire peer opens stream"))?;
-                // The private Session ask, version 2: the room, its epoch, the asker's cursor and
-                // the query, here the live tail anchored at `through` under the donor incarnation
-                // this member holds (`sessionstream::read_ask`, `Query::put`).
-                let mut e = Encoder::new();
-                e.array(6)
-                    .uint(2)
-                    .bytes(&room)
-                    .uint(0)
-                    .bytes(&[0u8; 32])
-                    .uint(0)
-                    .array(3)
-                    .uint(0)
-                    .bytes(&incarnation)
-                    .uint(through);
-                write_frame(&mut send, &e.finish())
-                    .await
-                    .map_err(|e| refused(e, "APPARATUS: private wire peer asks"))?;
-                send.finish()
-                    .expect("APPARATUS: private wire peer finishes request");
-                Ok::<_, vox_core::wire::WireError>(
-                    read_frame(&mut recv, 4 * 1024 * 1024)
-                        .await
-                        .map_err(|e| {
-                            refused(e, "PRODUCT: member's private Session page exchange failed")
-                        })?
-                        .expect("PRODUCT: member received no private Session response"),
-                )
-            });
-            let bytes = match page {
-                Ok(bytes) => bytes,
-                Err(code) => {
-                    eprintln!(
-                        "[proof] {name} refused {}'s private Session ask ({code:?}): it served \
-                         nothing outside the member's current grant",
-                        member.name
-                    );
-                    continue 'holders;
-                }
-            };
-            // The answer, version 2: cursor, more, the records each with its position, and the
-            // locator hints (`sessionstream::answer`).
-            let mut d = Decoder::new(&bytes);
-            assert_eq!(
-                d.array().expect("PRODUCT: private Session page array"),
-                6,
-                "PRODUCT: malformed private Session page"
+            let page = scoped_served(
+                &rt,
+                &member_endpoint,
+                member_name,
+                donor,
+                scope,
+                ScopedAsk::Newest,
             );
-            assert_eq!(
-                d.uint().expect("PRODUCT: private Session page integer"),
-                2,
-                "PRODUCT: wrong private Session page version"
-            );
-            let _incarnation: [u8; 32] = d
-                .bytes()
-                .expect("PRODUCT: private Session page incarnation")
-                .try_into()
-                .expect("PRODUCT: invalid private Session incarnation");
-            let _after = d.uint().expect("PRODUCT: private Session page integer");
-            let more = d.uint().expect("PRODUCT: private Session page integer");
-            let records = d.array().expect("PRODUCT: private Session page array");
-            for _ in 0..records {
-                assert_eq!(
-                    d.array().expect("PRODUCT: private Session record pair"),
-                    2,
-                    "PRODUCT: malformed private Session record pair"
+            for hash in &page.records {
+                assert!(
+                    held.contains(hash),
+                    "PRODUCT: {} ({what}) served {member_name} a revision-3 record his own \
+                     node does not list on his Newest ask: ciphertext outside his grant",
+                    donor.0
                 );
-                let _position = d.uint().expect("PRODUCT: private Session record position");
-                let wire = d.bytes().expect("PRODUCT: private Session record bytes");
-                let hash = vox_core::hash::sha256(wire);
-                assert!(allowed.contains(&hash),
-                    "PRODUCT: {name} served earlier step ciphertext or an unreported lifecycle record to {} outside its current grant", member.name);
             }
-            let hints = d.array().expect("PRODUCT: private Session hint array");
-            for _ in 0..hints {
-                assert_eq!(
-                    d.array().expect("PRODUCT: private Session hint pair"),
-                    2,
-                    "PRODUCT: malformed private Session hint"
-                );
-                let _ = d.uint().expect("PRODUCT: private Session hint position");
-                let _ = d.bytes().expect("PRODUCT: private Session hint hash");
-            }
-            d.finish()
-                .expect("PRODUCT: extra bytes in private Session page");
-            if more != 0 {
-                assert_eq!(more, 1, "PRODUCT: invalid private Session continuation");
-            }
-            finished = through == 32 * 32;
+            eprintln!(
+                "[proof] {member_name} is served {} records by {} ({what}) on his revision-3 \
+                 Newest ask, each one his own node lists",
+                page.records.len(),
+                donor.0
+            );
+            continue;
         }
-        assert!(
-            finished,
-            "APPARATUS: bounded private wire probe did not finish the staged history"
+        // The positive control: the same asks serve a member alice trusts with drive.
+        let (Some((_, _, control_name, control_fp)), Some(control_endpoint)) =
+            (&control_offline, &control_endpoint)
+        else {
+            panic!("APPARATUS: a member without Drive is read against an entitled positive control")
+        };
+        let page = scoped_served(
+            &rt,
+            control_endpoint,
+            control_name,
+            donor,
+            scope,
+            ScopedAsk::Policy,
+        );
+        let grant = scoped_state(&page, control_name, *control_fp, donor, what);
+        // The control's own floor ask: one position above the start of its grant.
+        let before = ScopedAsk::Before {
+            generation: grant.generation,
+            iteration: grant
+                .iteration
+                .checked_add(1)
+                .expect("APPARATUS: a grant at u64::MAX"),
+        };
+        scoped_served(&rt, control_endpoint, control_name, donor, scope, before);
+        scoped_served(
+            &rt,
+            control_endpoint,
+            control_name,
+            donor,
+            scope,
+            ScopedAsk::Newest,
         );
         eprintln!(
-            "[proof] {name} served no earlier step ciphertext or unreported lifecycle record to {}",
-            member.name
+            "[proof] {control_name}, whom alice trusts with drive, is served the revision-3 \
+             Policy, Before and Newest asks by {} ({what}): {member_name}'s refusals below are \
+             the product's, not the ask's",
+            donor.0
         );
+
+        // The member's own asks, byte for byte the control's.
+        match scoped_pull(&rt, &member_endpoint, donor, scope, ScopedAsk::Policy) {
+            Ok(ScopedAnswer::Page(ScopedPage {
+                control: ScopedControl::Denial { recipient },
+                records,
+            })) if recipient == member_fp && records.is_empty() => {
+                // Only the author writes a Denial, and only for a member it has stopped holding
+                // (`pending_session.rs`: a former holder's, never a never-holder's).
+                assert!(
+                    standing == Standing::Lost && what == "the owner",
+                    "PRODUCT: {} ({what}) answered {member_name}, a {standing:?} member, a \
+                     Denial: only his author may, and only a former holder has one",
+                    donor.0
+                );
+                eprintln!(
+                    "[proof] {} answered {member_name}'s bare revision-3 permission ask with \
+                     his own Denial alone",
+                    donor.0
+                );
+            }
+            Ok(ScopedAnswer::Page(page)) => panic!(
+                "PRODUCT: {} ({what}) served {member_name}, whom alice does not trust with \
+                 Drive, a revision-3 page: {:?} with {} records",
+                donor.0,
+                page.control,
+                page.records.len()
+            ),
+            Ok(ScopedAnswer::Refused) => {
+                assert!(
+                    !(standing == Standing::Lost && what == "the owner"),
+                    "PRODUCT: the owner reset {member_name}'s bare permission ask instead of \
+                     answering his own Denial"
+                );
+                eprintln!(
+                    "[proof] {} ({what}) refused {member_name}'s revision-3 Policy ask, the \
+                     ask that served {control_name}: it served him nothing",
+                    donor.0
+                );
+            }
+            Err(why) => panic!(
+                "APPARATUS: {member_name}'s revision-3 Policy ask to {}: {why}",
+                donor.0
+            ),
+        }
+        for ask in [before, ScopedAsk::Newest] {
+            match scoped_pull(&rt, &member_endpoint, donor, scope, ask) {
+                Ok(ScopedAnswer::Refused) => eprintln!(
+                    "[proof] {} ({what}) refused {member_name}'s revision-3 {ask:?} ask, the \
+                     ask that served {control_name}: it served him nothing",
+                    donor.0
+                ),
+                Ok(ScopedAnswer::Page(page)) => panic!(
+                    "PRODUCT: {} ({what}) served {member_name}, whom alice does not trust with \
+                     Drive, {} revision-3 records on his {ask:?} ask, outside his grant",
+                    donor.0,
+                    page.records.len()
+                ),
+                Err(why) => panic!(
+                    "APPARATUS: {member_name}'s revision-3 {ask:?} ask to {}: {why}",
+                    donor.0
+                ),
+            }
+        }
     }
-    drop(endpoint);
+
+    drop((control_endpoint, member_endpoint));
     drop(rt);
-    drop(profile);
-    let child = vox_cmd(&member.data)
-        .args(["daemon", "--listen", "127.0.0.1:0", "--anchor", anchor])
-        .arg("--passphrase-file")
-        .arg(&member.pass)
-        .env("VOX_DATA_DIR", &member.data)
-        .env("VOX_CONFIG_DIR", member.data.join("cfg"))
-        .env_remove("VOX_ROOM")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("APPARATUS: restart private wire probe member");
-    member._daemon = Some(Proc(child));
-    assert!(
-        until(Duration::from_secs(90), || member
-            .vox(&["room", "list"], None)
-            .0),
-        "APPARATUS: private wire probe member did not restart"
-    );
+    drop(control_offline);
+    drop(member_profile);
+    let log = member.data.join("reopen.daemon.err");
+    restart(member, anchor, &log);
+    if let Some(c) = control {
+        let log = c.data.join("reopen.daemon.err");
+        restart(c, anchor, &log);
+    }
 }
 
 /// The opening record of alice's Session as `m`'s node lists it (`SessionsPage`), if it lists it.
@@ -1824,248 +2670,6 @@ fn readmitted_member_keeps_read_private_history_but_cannot_backfill_unseen_histo
     eprintln!("[proof] FX62 private history: retained read row, excluded unseen old rows, delivered forward row");
 }
 
-/// A private Session archive ask, as `sessionstream::Query` puts it on the wire.
-enum ArchiveAsk {
-    /// `ArchiveInventory { lo, hi, before: hi + 1 }`: the positions in `lo..=hi` the donor lists.
-    Inventory { lo: u64, hi: u64 },
-    /// `ArchiveRecords { lo, hi, positions }`: the exact records at those positions.
-    Records {
-        lo: u64,
-        hi: u64,
-        positions: Vec<(u64, [u8; 32])>,
-    },
-}
-
-/// Positions, each with a SHA-256: the locators a donor lists, or the records it serves.
-type Positions = [(u64, [u8; 32])];
-
-/// What a donor answered one [`ArchiveAsk`]: the positions it listed and the records it served
-/// (position, SHA-256 of the record's wire bytes), or its refusal.
-enum ArchiveAnswer {
-    Answered(Vec<(u64, [u8; 32])>, Vec<(u64, [u8; 32])>),
-    /// The donor reset the ask with its authorization refusal: `WireError::AuthenticatorInvalid`,
-    /// the one generic code a peer may not see past (`transport::streams::refuse`).
-    Refused,
-}
-
-impl ArchiveAnswer {
-    /// The positions listed and the records served, unless the ask was refused.
-    fn answered(&self) -> Option<(&Positions, &Positions)> {
-        match self {
-            Self::Answered(hints, records) => Some((hints, records)),
-            Self::Refused => None,
-        }
-    }
-}
-
-/// Ask `donor`'s node, as `member` and over the wire, the private Session archive asks
-/// `plan` makes of what `member` holds of that donor: the donor incarnation and position its own
-/// node saved for it (`SEG_PRIVATE_PULLS`). `member`'s daemon is stopped for the asks (its node's
-/// identity signs them) and started again after. A test-side attacker: apparatus (ADR-018).
-fn raw_archive(
-    member: &mut Member,
-    donor: &Member,
-    room: [u8; 32],
-    anchor: &str,
-    plan: impl Fn(u64) -> Vec<ArchiveAsk>,
-) -> (u64, Vec<ArchiveAnswer>) {
-    use vox_core::atrest::idfactor::SignatureIdentityFactor;
-    use vox_core::atrest::store::{open_segment, SegmentKind};
-    use vox_core::cbor::{Decoder, Encoder};
-    use vox_core::node::link::b32_decode;
-    use vox_core::node::paths::Paths;
-    use vox_core::node::profile::Profile;
-    use vox_core::transport::framing::{read_frame, write_frame};
-    use vox_core::transport::quic::VoxEndpoint;
-    use vox_core::transport::streams::{open_typed, StreamKind};
-
-    let (_, status, _) = donor.vox(&["status", "--json"], None);
-    let addr = ports::loopback_listen(&status).expect("APPARATUS: donor address");
-    let donor_fp = b32_decode(&donor.fp, "donor").expect("APPARATUS: donor fingerprint");
-    drop(member._daemon.take());
-    let paths = Paths::resolve(
-        "default",
-        Some(&member.data),
-        Some(&member.data.join("cfg")),
-    )
-    .expect("APPARATUS: stopped member paths");
-    let mut profile = Profile::open(paths).expect("APPARATUS: stopped member opens");
-    profile
-        .unlock(ID_PASS.as_bytes())
-        .expect("APPARATUS: stopped member unlocks");
-    let (incarnation, told) = {
-        let store = profile.store();
-        let sek = store
-            .get_sek_wrap(&room)
-            .expect("APPARATUS: member room key reads")
-            .expect("APPARATUS: member room key")
-            .unwrap_sek(
-                &SignatureIdentityFactor::new(profile.signer().expect("APPARATUS: member signs")),
-                &room,
-                ROOM_PASS.as_bytes(),
-            )
-            .expect("APPARATUS: member room key unwraps");
-        let segment = store
-            .get_segment(&room, SegmentKind::KeyMaterial, 23)
-            .expect("APPARATUS: member private pull cursor reads")
-            .unwrap_or_else(|| {
-                panic!(
-                    "CANNOT MEASURE: {}'s node saved no private pull cursor",
-                    member.name
-                )
-            });
-        let bytes = open_segment(&sek, SegmentKind::KeyMaterial, 23, &segment)
-            .expect("APPARATUS: member private pull cursor opens");
-        let mut d = Decoder::new(&bytes);
-        d.array().expect("APPARATUS: private pull cursor");
-        d.uint().expect("APPARATUS: private pull cursor version");
-        d.bytes().expect("APPARATUS: own private incarnation");
-        d.bytes().expect("APPARATUS: private pull binding");
-        let mut told = None;
-        for _ in 0..d.array().expect("APPARATUS: private pull peers") {
-            d.array().expect("APPARATUS: private pull peer cursor");
-            let peer: [u8; 32] = d.bytes().expect("APPARATUS: donor").try_into().unwrap();
-            let incarnation: [u8; 32] = d
-                .bytes()
-                .expect("APPARATUS: donor incarnation")
-                .try_into()
-                .unwrap();
-            let position = d.uint().expect("APPARATUS: donor position");
-            if peer == donor_fp {
-                told = Some((incarnation, position));
-            }
-        }
-        told.unwrap_or_else(|| {
-            panic!(
-                "CANNOT MEASURE: {}'s node holds no cursor of {}'s private steps",
-                member.name, donor.name
-            )
-        })
-    };
-    let signer = profile.signer_arc().expect("APPARATUS: member signs");
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("APPARATUS: raw peer runtime");
-    let endpoint = rt.block_on(async {
-        VoxEndpoint::bind(signer, "127.0.0.1:0".parse().unwrap())
-            .expect("APPARATUS: raw peer binds")
-    });
-    let connection = rt
-        .block_on(endpoint.connect(addr, donor_fp, raw_sync::now()))
-        .expect("APPARATUS: raw peer connects to the donor");
-    let mut answers = Vec::new();
-    for (n, ask) in plan(told).into_iter().enumerate() {
-        // The private Session ask, version 2 (`sessionstream::Ask::wire`): the room, its epoch,
-        // the asker's cursor under the donor incarnation it holds, and the query.
-        let mut e = Encoder::new();
-        e.array(6)
-            .uint(2)
-            .bytes(&room)
-            .uint(0)
-            .bytes(&incarnation)
-            .uint(told);
-        match &ask {
-            ArchiveAsk::Inventory { lo, hi } => {
-                e.array(4).uint(2).uint(*lo).uint(*hi).uint(hi + 1);
-            }
-            ArchiveAsk::Records { lo, hi, positions } => {
-                e.array(4)
-                    .uint(3)
-                    .uint(*lo)
-                    .uint(*hi)
-                    .array(positions.len());
-                for (id, hash) in positions {
-                    e.array(2).uint(*id).bytes(hash);
-                }
-            }
-        }
-        let body = e.finish();
-        let answer = rt.block_on(async {
-            let (mut send, mut recv) = open_typed(&connection, StreamKind::Session).await?;
-            write_frame(&mut send, &body).await?;
-            send.finish().expect("APPARATUS: raw peer finishes its ask");
-            read_frame(&mut recv, 4 * 1024 * 1024).await
-        });
-        // Only the donor's own authorization refusal is a refusal. Anything else that ends the ask
-        // without an answer (a transport fault, the stream's end, a timeout) measured nothing.
-        let bytes = match answer {
-            Ok(Some(bytes)) => bytes,
-            Err(vox_core::error::Error::PeerRefused(
-                vox_core::wire::WireError::AuthenticatorInvalid,
-            )) => {
-                answers.push(ArchiveAnswer::Refused);
-                continue;
-            }
-            Ok(None) => panic!(
-                "CANNOT MEASURE: {}'s wire ended {}'s ask {n} with neither an answer nor its \
-                 refusal",
-                donor.name, member.name
-            ),
-            Err(e) => panic!(
-                "CANNOT MEASURE: {}'s ask {n} of {}'s wire ended in a transport fault or timeout, \
-                 not an answer or the donor's refusal: {e:?}",
-                member.name, donor.name
-            ),
-        };
-        answers.push({
-            // The answer, version 2 (`sessionstream::answer`): cursor, more, the records each with
-            // its position, and the locator hints.
-            let mut d = Decoder::new(&bytes);
-            assert!(
-                d.array().ok() == Some(6) && d.uint().ok() == Some(2),
-                "PRODUCT: malformed private Session page"
-            );
-            d.bytes().expect("PRODUCT: page incarnation");
-            d.uint().expect("PRODUCT: page cursor");
-            d.uint().expect("PRODUCT: page continuation");
-            let mut records = Vec::new();
-            for _ in 0..d.array().expect("PRODUCT: page records") {
-                d.array().expect("PRODUCT: page record pair");
-                let id = d.uint().expect("PRODUCT: record position");
-                records.push((
-                    id,
-                    vox_core::hash::sha256(d.bytes().expect("PRODUCT: record bytes")),
-                ));
-            }
-            let mut hints = Vec::new();
-            for _ in 0..d.array().expect("PRODUCT: page hints") {
-                d.array().expect("PRODUCT: page hint pair");
-                let id = d.uint().expect("PRODUCT: hint position");
-                let hash: [u8; 32] = d
-                    .bytes()
-                    .expect("PRODUCT: hint hash")
-                    .try_into()
-                    .expect("PRODUCT: hint hash length");
-                hints.push((id, hash));
-            }
-            d.finish()
-                .expect("PRODUCT: extra bytes in private Session page");
-            ArchiveAnswer::Answered(hints, records)
-        });
-    }
-    drop(connection);
-    drop(endpoint);
-    drop(rt);
-    drop(profile);
-    let log = member.data.join("after-raw.err");
-    restart(member, anchor, &log);
-    (told, answers)
-}
-
-/// [`ArchiveAsk::Inventory`] windows covering `1..=through`, each at most one page wide.
-fn inventory_of(through: u64) -> Vec<ArchiveAsk> {
-    use vox_core::node::channel::PRIVATE_PAGE_RECORDS;
-    let width = PRIVATE_PAGE_RECORDS as u64;
-    (0..through.div_ceil(width))
-        .map(|w| ArchiveAsk::Inventory {
-            lo: w * width + 1,
-            hi: ((w + 1) * width).min(through),
-        })
-        .collect()
-}
-
 /// Restart `m`'s daemon on its own data root, as a person starts it again after it was away.
 fn restart(m: &mut Member, anchor: &str, log: &Path) {
     let child = vox_cmd(&m.data)
@@ -2080,11 +2684,22 @@ fn restart(m: &mut Member, anchor: &str, log: &Path) {
         .spawn()
         .expect("APPARATUS: restart a daemon");
     m._daemon = Some(Proc(child));
-    assert!(
-        until(Duration::from_secs(90), || m.vox(&["room", "list"], None).0),
-        "CANNOT MEASURE: {}'s restarted daemon never answered `vox room list`",
-        m.name
-    );
+    if !until(Duration::from_secs(90), || m.vox(&["room", "list"], None).0) {
+        // What the daemon said and whether it is still running: the log is the daemon's own
+        // file, read before the scratch root goes.
+        let exited = m
+            ._daemon
+            .as_mut()
+            .and_then(|proc| proc.0.try_wait().ok().flatten())
+            .is_some();
+        let said =
+            std::fs::read_to_string(log).unwrap_or_else(|e| format!("<log unreadable: {e}>"));
+        panic!(
+            "CANNOT MEASURE: {}'s restarted daemon never answered `vox room list` (exited: \
+             {exited}); its log:\n{said}",
+            m.name
+        );
+    }
 }
 
 /// Up to `limit` rounds until `done`: alice appends one private Session step, and the
@@ -2130,8 +2745,49 @@ fn session_lines(m: &Member, room: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One explicit page, asked again while the node tears it. A page a fold of the room's Session
+/// activity tore is the documented refusal (`SESSION_ACTIVITY_CHANGED`); the client re-asks a
+/// page with a cursor once, and a person then refreshes the same page, so this does too, at the
+/// client's own pace (`SESSION_PAGE_POLL`) for its own patience (`SESSION_PAGE_PATIENCE`).
+/// Returns the last answer and whether it was that refusal.
+fn explicit_page(
+    m: &Member,
+    room: &str,
+    session: &str,
+    cursor: &str,
+) -> (bool, String, String, bool) {
+    use vox_core::node::ipc::{SESSION_ACTIVITY_CHANGED, SESSION_PAGE_PATIENCE, SESSION_PAGE_POLL};
+    let moving = format!(
+        "vox: {}",
+        vox_core::error::Error::StreamRefused(SESSION_ACTIVITY_CHANGED)
+    );
+    let began = Instant::now();
+    loop {
+        let (ok, out, err) = m.vox(
+            &[
+                "room",
+                "session",
+                room,
+                session,
+                "--details",
+                "--json",
+                "--before",
+                cursor,
+            ],
+            None,
+        );
+        let torn = !ok && err.lines().any(|line| line.trim() == moving);
+        if !torn || began.elapsed() >= SESSION_PAGE_PATIENCE {
+            return (ok, out, err, torn);
+        }
+        std::thread::sleep(SESSION_PAGE_POLL);
+    }
+}
+
 /// Explicit CLI paging, including Details. Unlike the CLI's newest-turn convenience read,
 /// every request carries an entry-hash cursor and therefore exercises bounded page selection.
+/// A page its node kept tearing for the client's whole patience cannot measure that page: the
+/// node's Session activity was still moving, which says nothing about the cursor's interval.
 fn session_pages(
     m: &Member,
     room: &str,
@@ -2147,22 +2803,16 @@ fn session_pages(
             "PRODUCT: paging repeated cursor {cursor}"
         );
         cursors.push(cursor.clone());
-        let (ok, out, err) = m.vox(
-            &[
-                "room",
-                "session",
-                room,
-                session,
-                "--details",
-                "--json",
-                "--before",
-                &cursor,
-            ],
-            None,
-        );
+        let (ok, out, err, torn) = explicit_page(m, room, session, &cursor);
         assert!(
             ok,
-            "PRODUCT: {} could not page before {cursor}: {out}{err}",
+            "{}: {} could not page before {cursor}: {out}{err}",
+            if torn {
+                "CANNOT MEASURE: the node kept tearing the page as the room's Session activity \
+                 moved, past the client's patience"
+            } else {
+                "PRODUCT"
+            },
             m.name
         );
         let page: Vec<serde_json::Value> = out
@@ -2280,15 +2930,24 @@ fn append_body(
 /// 2. **A member given drive before the Session opened** (frank), whose first pull of alice's
 ///    private steps comes only after more than a page of them was written, lists the Session and
 ///    reads every line of it, the opening's prompt included, as alice reads them.
-///    Frank retains this original first-pull-after-a-page case; bob separately stays online
-///    with his drive-key packages held, exercising D5's deterministic late-key insertion.
+///    Frank retains this original first-pull-after-a-page case. Bob joins with read only and is
+///    given drive, the room's public encryption already established, before the Session opens;
+///    he stays online beside eve as an in-time reader.
 /// 3. **A member whose join and drive came after the opening** (dave) receives neither the
 ///    opening's prompt nor any step written before his grant, though his first pull skips the
 ///    whole earlier interval: he reads only the steps written after his grant (ADR-031 SA-8).
-///    At alice's wire (a raw peer signing as dave, apparatus): asked for the inventory of every
-///    position before his grant, the interval his node now owes itself as recovery demand, and
-///    for the exact records an entitled member (bob, asked the same way) is listed there, alice's
-///    node lists him no position and serves him no record: each ask is refused or answered empty.
+///    At the wire, with revision-3 asks from dave's own identity once his node holds every step
+///    written after his grant: alice and carol (a relay) answer his permission ask with a State
+///    that holds him; the page either serves him strictly before the position one above his
+///    grant's start (which holds, under the author's floor, at most the record at that start),
+///    and his newest page, hold only records his own node already lists — nothing from before
+///    his grant.
+///
+/// Late-key insertion (a Drive key reaching a member after the records it opens) is not staged
+/// here: the held-packages knob holds sender-key packages, not the revision-3 Drive keys a
+/// private Delivery carries, and bob holds the room's key before his grant. That coverage is
+/// `a_claude_session_is_mirrored_and_answered_from_either_side_proof`'s, where a grant waits on a
+/// key package the member does not yet hold.
 ///
 /// Waiting: each round appends a private Session step and counts only when the member's raw
 /// CLI transcript holds its exact hash, as H-17's private Session rounds do. A member still
@@ -2300,16 +2959,16 @@ fn append_body(
 /// Recovery regression probe: restore `&& restored` in `let gap = self.gap;`
 /// (`pending_upgrade/page.rs`, the gating added with #1188). Only a concrete PRODUCT
 /// assertion counts as its verdict; a control or private-round watchdog does not.
-/// Mutant for the donor's wire: the iteration floor in
-/// `permitted_to` checked only for the donor itself; alice lists and serves dave his pre-grant
-/// steps: red PRODUCT.
+/// Mutant for the serving donor: `VerifiedControl::permits` no longer checks a record against
+/// the grant's `start`; alice or carol serves dave, on his revision-3 Before ask one position
+/// above that start, the pre-grant records below it: red PRODUCT. (The `permitted_to`
+/// iteration-floor mutant alone is masked by `permits` on this path.)
 ///
 /// [`PRIVATE_PAGE_RECORDS`]: vox_core::node::channel::PRIVATE_PAGE_RECORDS
 /// [`PRIVATE_PULL_MARKS`]: vox_core::node::channel::PRIVATE_PULL_MARKS
 #[test]
 #[ignore = "an anchor and scratch member daemons with production Argon2id; CI runs it in release"]
 fn a_member_receives_every_session_step_written_while_it_was_away() {
-    test_knobs::require(&["VOX_TEST_HOLD_PACKAGES_FILE"]);
     use vox_core::node::channel::{PRIVATE_PAGE_RECORDS, PRIVATE_PULL_MARKS};
     // Cross both the private recovery window and the actual visible page boundary.
     const EXTRA: usize = {
@@ -2332,13 +2991,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         .expect("APPARATUS: a runtime");
     let (_anchor, spec) = anchor(tmp.path());
     let alice = member(tmp.path(), "alice", &spec);
-    let hold = tmp.path().join("bob-hold-packages");
-    let mutant = std::env::var("VOX_MUTANT_D5_ARRIVAL_ORDER").ok();
-    let mut bob_env = vec![("VOX_TEST_HOLD_PACKAGES_FILE", hold.to_str().unwrap())];
-    if let Some(mutant) = mutant.as_deref() {
-        bob_env.push(("VOX_MUTANT_D5_ARRIVAL_ORDER", mutant));
-    }
-    let mut bob = member_env(tmp.path(), "bob", &spec, &bob_env);
+    let bob = member(tmp.path(), "bob", &spec);
     let eve = member(tmp.path(), "eve", &spec);
     let mut frank = member(tmp.path(), "frank", &spec);
     let mut carol = member(tmp.path(), "carol", &spec);
@@ -2381,8 +3034,8 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     // Drive is granted before any Session record exists; his first private pull is after EXTRA.
     drop(frank._daemon.take());
-    // Establish ordinary room encryption before holding the separate drive-key upgrade.
-    std::fs::write(&hold, b"hold").expect("APPARATUS: hold Session key packages");
+    // Bob's drive is an upgrade after the room's public encryption reached him, granted before
+    // the Session opens.
     alice.trust(&bob, true);
     let id = channel_id(&rt, &alice, &room);
     let mut seq = 0;
@@ -2399,9 +3052,9 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         }
     };
 
-    // Bob pulls throughout with his packages held; Carol has the key in time, then is away.
-    // Eve remains connected with the key in time as the unchanged-reader control.
-    // Frank is already away before the opening, preserving IO-26's separate first-pull case.
+    // Bob and Carol have the key in time; Carol is then away. Eve remains connected with the key
+    // in time as the unchanged-reader control. Frank is already away before the opening,
+    // preserving IO-26's separate first-pull case.
     let (ok, o, e) = alice.vox_with(
         &["agent", "hook", "--node", "default", "--room", &room],
         Some(&format!(
@@ -2464,15 +3117,17 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         append_body(&rt, &alice, id, SESSION, body);
     }
     assert!(
-        posts_until_read(&alice, &bob, &room, "D5-PACKAGES-HELD")
-            && can_drive(&bob, &room) != Some(true)
-            && opened(&bob, &room).is_empty(),
-        "APPARATUS: Bob's late-key hold was not staged"
+        posts_until_read(&alice, &bob, &room, "BOB-DRIVE-BEFORE-OPENING"),
+        "CANNOT MEASURE: bob, his drive granted before the opening, never read alice's room \
+         messages"
     );
     assert!(
-        until(Duration::from_secs(90), || session_lines(&alice, &room)
-            == session_lines(&eve, &room)),
-        "CANNOT MEASURE: the in-time control did not finish receiving the staged Session"
+        until(Duration::from_secs(90), || {
+            [&bob, &eve]
+                .iter()
+                .all(|m| session_lines(&alice, &room) == session_lines(m, &room))
+        }),
+        "CANNOT MEASURE: the in-time readers did not finish receiving the staged Session"
     );
     let owned = session_lines(&alice, &room);
     assert!(
@@ -2482,7 +3137,6 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     restart(&mut carol, &spec, &tmp.path().join("carol-back.err"));
     restart(&mut frank, &spec, &tmp.path().join("frank-back.err"));
-    std::fs::remove_file(&hold).expect("APPARATUS: release held key packages");
 
     // (1) and (2): what the member reads is what alice reads, every line.
     // Earlier readers' private rounds grow the author's inventory. Size each subsequent
@@ -2540,7 +3194,7 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     );
     assert!(
         bob_lists == Some(true),
-        "PRODUCT: bob, given drive before the Session opened with his key held, must list the \
+        "PRODUCT: bob, given read then drive before the Session opened, must list the \
          Session (listed {bob_lists:?}) and read every line including the opening: \
          alice reads {} lines, bob {}",
         alice_has.len(),
@@ -2613,8 +3267,11 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
     let held_before = session_pages(&alice, &room, SESSION, &held).0;
     for m in [&bob, &carol, &eve, &frank] {
         let (actual, cursors) = session_pages(m, &room, SESSION, &boundary);
-        assert_eq!(actual, expected,
-            "PRODUCT D5: {}'s explicit pages after late-key/recovery differ from author's order/Details", m.name);
+        assert_eq!(
+            actual, expected,
+            "PRODUCT: {}'s explicit pages after recovery differ from author's order/Details",
+            m.name
+        );
         assert!(
             cursors.len() > 1,
             "PRODUCT: {} lost cross-page activity",
@@ -2644,33 +3301,12 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
             m.name
         );
     }
-    eprintln!("[proof] D5 daemon: late-key Bob, IO26 away Carol and first-pull Frank, in-time Eve; {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps",
+    eprintln!("[proof] IO-26 daemon: away Carol, first-pull Frank, in-time Eve and Bob (drive granted before the opening); {} lines across {} explicit pages equal author including known prompt/replies/multipart Details; retained public cursor stable after newer steps",
         expected.len(), author_cursors.len());
     // No deterministic pause inside the older-record recovery walk is staged here.
     eprintln!("[proof] NOT OBSERVED: paging back while older recovered steps are still landing");
 
-    // (3) Dave joins and gains drive after the opening and every step so far. First what an
-    // entitled member is listed of that interval at alice's wire: bob, asked as dave will be.
-    let (pre_grant, bob_answers) = raw_archive(&mut bob, &alice, id, &spec, inventory_of);
-    let listed: Vec<(u64, [u8; 32])> = bob_answers
-        .iter()
-        .flat_map(|answer| {
-            answer
-                .answered()
-                .into_iter()
-                .flat_map(|(hints, _)| hints.iter().copied())
-        })
-        .collect();
-    assert!(
-        bob_answers.iter().all(|a| a.answered().is_some()) && listed.len() > EXTRA,
-        "CANNOT MEASURE: alice's wire did not list bob, an entitled member, the {EXTRA}+ steps of \
-         positions 1..={pre_grant}: {} listed, answers {:?}",
-        listed.len(),
-        bob_answers
-            .iter()
-            .map(|a| a.answered().map(|(h, r)| (h.len(), r.len())))
-            .collect::<Vec<_>>()
-    );
+    // (3) Dave joins and gains drive after the opening and every step so far.
     let before: Vec<(String, String)> = session_lines(&alice, &room);
     let mut dave = member(tmp.path(), "dave", &spec);
     let (ok, o, e) = dave.vox(
@@ -2708,67 +3344,17 @@ fn a_member_receives_every_session_step_written_while_it_was_away() {
         "PRODUCT: dave, whose join and drive came after the opening, must receive neither the \
          opening's prompt nor any step written before his grant: he reads {earlier:?}"
     );
-    // At alice's wire: dave asks for the inventory of the whole pre-grant interval, which his
-    // first pull skipped and his node now owes itself as recovery demand (positions 1 to his
-    // first cursor), and for the exact records bob was listed there. Alice lists him nothing and
-    // serves him nothing (SA-8): every ask is refused, or answered empty.
-    let width = vox_core::node::channel::PRIVATE_PAGE_RECORDS as u64;
-    let (dave_cursor, dave_answers) = raw_archive(&mut dave, &alice, id, &spec, |_| {
-        let mut asks = inventory_of(pre_grant);
-        let mut windows: std::collections::BTreeMap<u64, Vec<(u64, [u8; 32])>> =
-            std::collections::BTreeMap::new();
-        for (position, hash) in &listed {
-            windows
-                .entry((position - 1) / width)
-                .or_default()
-                .push((*position, *hash));
-        }
-        asks.extend(
-            windows
-                .into_iter()
-                .map(|(w, positions)| ArchiveAsk::Records {
-                    lo: w * width + 1,
-                    hi: (w + 1) * width,
-                    positions,
-                }),
-        );
-        asks
-    });
-    let served: Vec<_> = dave_answers
-        .iter()
-        .filter_map(ArchiveAnswer::answered)
-        .filter(|(hints, records)| !hints.is_empty() || !records.is_empty())
-        .collect();
-    let refused = dave_answers
-        .iter()
-        .filter(|a| matches!(a, ArchiveAnswer::Refused))
-        .count();
-    eprintln!(
-        "[proof] dave (cursor {dave_cursor}) asked alice's wire {} times for positions \
-         1..={pre_grant} and bob's {} listed records: {refused} refused (AuthenticatorInvalid), \
-         {} answered empty, {} answered with something",
-        dave_answers.len(),
-        listed.len(),
-        dave_answers.len() - refused - served.len(),
-        served.len()
-    );
-    assert!(
-        dave_cursor >= pre_grant,
-        "CANNOT MEASURE: dave's node never pulled past the pre-grant interval ({dave_cursor} < \
-         {pre_grant})"
-    );
-    let listed_to_dave: Vec<u64> = served
-        .iter()
-        .flat_map(|(hints, _)| hints.iter().map(|(id, _)| *id))
-        .collect();
-    let served_to_dave: Vec<u64> = served
-        .iter()
-        .flat_map(|(_, records)| records.iter().map(|(id, _)| *id))
-        .collect();
-    assert!(
-        served.is_empty(),
-        "PRODUCT: alice's node listed dave positions {listed_to_dave:?} and served him records at \
-         positions {served_to_dave:?}, all from before his grant (1..={pre_grant}), though his \
-         join and drive came after the opening"
+    // At the wire, with dave's own identity: alice and carol, a relay, answer his bare
+    // permission ask with a State that holds him, and the newest page either serves him holds
+    // only records his own node already lists — nothing from before his grant (SA-8).
+    private_wire_refused(
+        &mut dave,
+        None,
+        &alice,
+        &[&alice, &carol],
+        id,
+        &room,
+        &spec,
+        Standing::Holds,
     );
 }

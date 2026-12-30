@@ -77,6 +77,7 @@ pub(crate) mod presentation;
 pub mod preview;
 pub mod probe;
 pub mod profile;
+pub mod public_participant;
 pub mod pulls;
 pub mod resolver;
 pub mod retention;

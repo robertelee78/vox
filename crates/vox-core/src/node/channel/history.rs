@@ -51,6 +51,10 @@ pub(crate) enum Query {
         prefix: String,
     },
     ArrivalHead,
+    Participants {
+        through: HistoryCursor,
+        after: Option<Digest32>,
+    },
     OperationPage {
         author: Digest32,
         op: String,
@@ -137,6 +141,11 @@ pub(crate) enum Reply {
     Governance(crate::node::api::GovernancePage),
     DisplayRevision(Digest32),
     ArrivalHead(HistoryCursor),
+    Participants {
+        rows: Vec<MessageRow>,
+        next: Option<Digest32>,
+        examined: usize,
+    },
     OperationPage {
         rows: Vec<MessageRow>,
         next: Option<(u64, Digest32)>,
@@ -196,7 +205,8 @@ impl Reply {
             | Self::Older { rows, .. }
             | Self::Page { rows, .. }
             | Self::ThreadPage { rows, .. }
-            | Self::OperationPage { rows, .. } => rows.iter().collect(),
+            | Self::OperationPage { rows, .. }
+            | Self::Participants { rows, .. } => rows.iter().collect(),
             Self::MemberHellos(page) => page.rows.iter().collect(),
             Self::CursorPage(page) => page.rows.iter().collect(),
             Self::NoticePage(page) => page.rows.iter().map(|row| &row.row).collect(),
@@ -330,6 +340,7 @@ impl View<'_> {
                 | Query::ViewPage { .. }
                 | Query::Agreement { .. }
                 | Query::OperationPage { .. }
+                | Query::Participants { .. }
                 | Query::Order { .. }
                 | Query::Prefix { .. }
                 | Query::ThreadPage { .. }
@@ -1528,6 +1539,63 @@ impl View<'_> {
                     tags.push(tag);
                 }
                 Ok(Reply::Footers { rows, tags })
+            }
+
+            Query::Participants { through, after } => {
+                self.view_instance(through.instance)?;
+                let mut cursor = after;
+                let mut rows = Vec::new();
+                let mut used = 0usize;
+                for examined in 0..16 {
+                    let Some((pair, hashes)) =
+                        self.rendered.participant_next(cursor, through.arrival)?
+                    else {
+                        return Ok(Reply::Participants {
+                            rows,
+                            next: None,
+                            examined,
+                        });
+                    };
+                    let mut selected = Vec::with_capacity(3);
+                    let mut charge = 0usize;
+                    for hash in hashes {
+                        let row = self
+                            .row(&hash)?
+                            .ok_or(Error::MalformedAtRest("public participant row missing"))?;
+                        if row.arrival > through.arrival
+                            || !vox_agentcomms::envelope::Envelope::parse(&row.text)
+                                .is_ok_and(|env| vox_agentcomms::version::counts(&env))
+                        {
+                            return Err(Failure::Storage(Error::MalformedAtRest(
+                                "public participant row binding",
+                            )));
+                        }
+                        charge = charge
+                            .saturating_add(row.text.len())
+                            .saturating_add(crate::node::ipc::ROW_OVERHEAD);
+                        selected.push(row);
+                    }
+                    if used.saturating_add(charge) > bytes {
+                        if rows.is_empty() {
+                            return Err(Failure::Request(
+                                "public participant witnesses exceed this read's byte capacity",
+                            ));
+                        }
+                        return Ok(Reply::Participants {
+                            rows,
+                            next: cursor,
+                            examined,
+                        });
+                    }
+                    used = used.saturating_add(charge);
+                    rows.extend(selected);
+                    cursor = Some(pair);
+                }
+                Ok(Reply::Participants {
+                    rows,
+                    next: cursor,
+                    examined: 16,
+                })
             }
 
             Query::OperationPage {

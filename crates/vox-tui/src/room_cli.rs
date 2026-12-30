@@ -485,6 +485,7 @@ pub(crate) async fn post(
     let channel_id = room_of(&mut client, room).await?;
     let body = prepare_post_origin(paths, channel_id, &body, session.as_deref())?;
     let body = prepare_reply(&mut client, channel_id, &body).await?;
+    announce_post_origin(paths, &mut client, channel_id, &body).await?;
     let _identity = crate::omp_identity::environment_guard(paths)?;
     match client
         .request(&Request::Post {
@@ -518,19 +519,53 @@ pub(crate) fn prepare_post_origin(
         .map_err(AppError::Usage)?;
     let mut env =
         Envelope::parse(body).map_err(|e| AppError::Usage(format!("refusing to post it: {e}")))?;
-    if !env.from.is_empty() && env.from != session {
+    let handle =
+        vox_core::node::public_participant::for_public_action(paths, &channel_id, &session)
+            .map_err(AppError::Usage)?;
+    if !env.from.is_empty() && env.from != handle {
         return Err(AppError::Usage(format!(
             "message from {} conflicts with the sending session {}; nothing was posted",
             vox_agentcomms::envelope::shown(&env.from, vox_agentcomms::envelope::SHOWN_NAME),
             vox_agentcomms::envelope::shown(&session, vox_agentcomms::envelope::SHOWN_NAME)
         )));
     }
-    env.from = session;
-    if coord::agent_marked() {
-        // The node fills the actual registered name. A raw model-written envelope does not.
-        env.at.session_name = None;
+    env.from = handle;
+    env.at = Default::default();
+    if let Some(data) = env.data.as_object_mut() {
+        data.remove("session");
+        data.insert(
+            vox_agentcomms::version::VOX_KEY.into(),
+            coord::VERSION.into(),
+        );
+        data.insert(
+            vox_agentcomms::version::CLAIMS_KEY.into(),
+            vox_agentcomms::version::CLAIM_RULES.into(),
+        );
     }
     Ok(env.to_text())
+}
+
+/// Public participation alone refreshes an announcement; private hooks never do.
+pub(crate) async fn announce_post_origin(
+    paths: &Paths,
+    client: &mut IpcClient,
+    room: Digest32,
+    text: &str,
+) -> Result<(), AppError> {
+    let env =
+        Envelope::parse(text).map_err(|e| AppError::Usage(format!("refusing to post it: {e}")))?;
+    if !env.from.is_empty()
+        && !matches!(
+            env.kind.as_str(),
+            vox_agentcomms::envelope::HELLO | vox_agentcomms::envelope::BYE
+        )
+    {
+        let snap = coord::snapshot(client, room).await?;
+        if !snap.announced(&env.from) {
+            coord::announce(paths, client, room, &env.from, &snap).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The structured half of `vox room post` (ADR-021 §7).
@@ -592,10 +627,8 @@ async fn members_of(
 /// member's whole fingerprint, so every reader resolves it to the same node. A word that names
 /// no member is refused, saying why.
 ///
-/// **`<member>/<session>` addresses one session of that member** (ADR-029 TA-1): the session is
-/// one of the member's Sessions in this room, named as `vox room sessions` names it (its id, 8 or
-/// more characters of it, or its name), and is carried as `<whole fingerprint>/<session id>`.
-/// One that has ended is refused, and nothing is posted (TA-5).
+/// `<member>/<participant>` selects an active public identity in this room, by complete
+/// opaque handle or an unambiguous prefix. Private Session ids and names are never aliases.
 pub(crate) async fn addressees(
     client: &mut IpcClient,
     channel_id: Digest32,
@@ -613,7 +646,7 @@ pub(crate) async fn addressees(
             .and_then(|(m, s)| Some((member(m).ok()?, s)))
         {
             Some((fp, typed)) => {
-                let session = session_of(client, channel_id, &fp, typed)
+                let session = public_participant_of(client, channel_id, &fp, typed)
                     .await
                     .map_err(|e| AppError::Usage(format!("refusing --to {w}: {e}")))?;
                 format!("{}/{session}", b32_encode(&fp))
@@ -629,21 +662,37 @@ pub(crate) async fn addressees(
     Ok(to)
 }
 
-/// One current open Session of this exact node, selected with bounded metadata pages.
-async fn session_of(
+/// One current public participant, from the daemon's bounded canonical participation fold.
+async fn public_participant_of(
     client: &mut IpcClient,
     room: Digest32,
     fp: &Digest32,
     typed: &str,
 ) -> Result<String, String> {
-    vox_core::node::sessions::selection::addressable(client, room, *fp, typed, |s| {
-        vox_agentcomms::envelope::session_label(
-            &crate::ident::name_of(&s.node),
-            s.name.as_deref(),
-            &s.id,
-        )
-    })
-    .await
+    let snap = coord::snapshot(client, room)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut handles: std::collections::BTreeSet<String> = snap
+        .participants
+        .into_iter()
+        .filter(|participant| {
+            participant.author == *fp
+                && vox_core::node::public_participant::is_handle(&participant.session)
+        })
+        .filter(|participant| {
+            participant.session == typed
+                || (typed.len() >= 8 && participant.session.starts_with(typed))
+        })
+        .map(|participant| participant.session)
+        .collect();
+    let first = handles
+        .pop_first()
+        .ok_or_else(|| "unknown public participant in this room".to_owned())?;
+    if handles.is_empty() {
+        Ok(first)
+    } else {
+        Err("public participant prefix is ambiguous; use its complete handle".into())
+    }
 }
 
 /// What a structured post did, for its caller to say (`vox room post`, the TUI's composer).
@@ -839,12 +888,48 @@ pub(crate) async fn post_structured(
     };
     let (mut client, cid, room_key) = open_room(paths, room).await?;
     vox_core::node::sessions::check_working_room(paths, &session, &cid).map_err(AppError::Usage)?;
+    let source = session;
+    let session = vox_core::node::public_participant::for_public_action(paths, &cid, &source)
+        .map_err(AppError::Usage)?;
     let to = addressees(&mut client, cid, &opts.to).await?;
     let snap = if work.is_some() {
         coord::participate(paths, &mut client, cid, &room_key, &session).await?
     } else {
-        coord::snapshot(&mut client, cid).await?
+        let snap = coord::snapshot(&mut client, cid).await?;
+        if !session.is_empty()
+            && !matches!(
+                kind.as_str(),
+                vox_agentcomms::envelope::HELLO | vox_agentcomms::envelope::BYE
+            )
+            && !snap.announced(&session)
+        {
+            coord::announce(paths, &mut client, cid, &session, &snap).await?
+        } else {
+            snap
+        }
     };
+    let snap = coord::adopt_before_work(
+        paths,
+        &mut client,
+        cid,
+        &source,
+        &session,
+        &kind,
+        &data,
+        snap,
+    )
+    .await?;
+    coord::prepare_adoption(
+        &mut client,
+        cid,
+        &source,
+        &session,
+        &kind,
+        &op,
+        &snap,
+        &mut data,
+    )
+    .await?;
     // **The attempt id, when the caller did not name one** (ADR-021 §2). It is seeded
     // from the log alone — the hash of this session's claim on the work item, or of its
     // own latest `failed` for that item since the claim — so an agent never mints one and
@@ -865,8 +950,14 @@ pub(crate) async fn post_structured(
         let seeded = match snap.fold.resources.get(w) {
             Some(State::Held {
                 owner, acquisition, ..
-            }) if owner.author == snap.me && owner.session == session => {
-                Some(seeded_attempt_id(&snap, w, &session, *acquisition))
+            }) if owner.author == snap.me
+                && vox_core::node::public_participant::matches_own(
+                    &session,
+                    &source,
+                    &owner.session,
+                ) =>
+            {
+                Some(seeded_attempt_id(&snap, w, &session, &source, *acquisition))
             }
             _ => None,
         };
@@ -886,11 +977,11 @@ pub(crate) async fn post_structured(
             .map(|p| p.envelope.re),
         _ => None,
     };
-    let (re, hops_of_reply, known_thread, mut notes) = answers(
+    let (re, hops_of_reply, known_thread, notes) = answers(
         &mut client,
         cid,
         paths,
-        (!session.is_empty() && recorded != Some(None)).then_some(session.as_str()),
+        (!source.is_empty() && recorded != Some(None)).then_some(source.as_str()),
         opts.re
             .as_deref()
             .or(recorded.as_ref().and_then(Option::as_deref)),
@@ -960,18 +1051,8 @@ pub(crate) async fn post_structured(
     };
     let is_result = draft.kind == vox_agentcomms::envelope::work::RESULT;
     let posting = coord::post_once(paths, &mut client, cid, &draft, &session, &op, &snap).await?;
-    // **An addressee that cannot be interrupted is named to the poster** (V210-169): the
-    // message is posted, and waits in the room for that session's next turn. This node's
-    // sessions only: another node decides for its own.
+    // Public routing does not probe or report private recipient liveness.
     let me = client.me().map(|m| b32_encode(&m)).unwrap_or_default();
-    if opts.urgent {
-        if let Some(line) = crate::wake::uninterruptible(paths, &me, &draft.to) {
-            notes.push(line);
-        }
-    }
-    // **What to expect of each other node addressed** (V030-17), from the room as it stands
-    // after the post. This node's own sessions are covered by the line above, from their
-    // registrations, which say more than the room does.
     let others: Vec<Digest32> = draft
         .to
         .iter()
@@ -1025,7 +1106,7 @@ pub(crate) async fn post_structured(
         // What follows this session's drain position, read from there (V210-120); the whole room
         // only if the node no longer holds it, or the cursor (one a build before positions
         // saved) names a message that came back (ADR-053 MP-11).
-        let from_cursor = match crate::agent_hook::load_cursor(paths, &room_key, &session) {
+        let from_cursor = match crate::agent_hook::load_cursor(paths, &room_key, &source) {
             Some(since) => coord::feed(&mut client, cid, since, 0)
                 .await
                 .ok()
@@ -1122,11 +1203,11 @@ pub async fn post_cmd(
                     else {
                         continue;
                     };
-                    match session_of(&mut client, cid, &fp, id).await {
+                    match public_participant_of(&mut client, cid, &fp, id).await {
                         Ok(found) if found == id => {}
                         Ok(_) => {
                             return Err(AppError::Usage(format!(
-                                "refusing to post it: no Session in this room is named {}",
+                                "refusing to post it: unknown public participant {}",
                                 vox_agentcomms::envelope::shown(
                                     id,
                                     vox_agentcomms::envelope::SHOWN_NAME
@@ -1234,9 +1315,8 @@ pub async fn post_cmd(
 struct Reach {
     /// The node, as this node names it.
     name: String,
-    /// The `data.wake` of each of its sessions' `hello`s still in force (no later `bye`): `""`
-    /// for a hello that did not say. Empty when none announced itself.
-    wakes: Vec<String>,
+    /// Public identities, not private Sessions or routes.
+    participants: Vec<String>,
     /// The machine each of those hellos says it runs on (ADR-020 §4.9b), its fields as they came.
     platforms: Vec<serde_json::Value>,
     /// When it last posted as an agent (a structured post), ms since the epoch.
@@ -1252,8 +1332,8 @@ impl Reach {
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
-            "announced": !self.wakes.is_empty(),
-            "wake": self.wakes,
+            "announced": !self.participants.is_empty(),
+            "participants": self.participants,
             "platforms": self.platforms,
             "last_posted_millis": self.last_posted,
             "you_trust": self.you_trust,
@@ -1281,20 +1361,26 @@ fn reach_of(
     snap: &coord::Snapshot,
     fp: &Digest32,
     last_posted: Option<u64>,
-    urgent: bool,
+    _urgent: bool,
     outbound: &[Digest32],
     inbound: &[Digest32],
 ) -> Reach {
-    use vox_agentcomms::envelope::{BYE, HELLO};
-    let theirs = || snap.posted.iter().filter(|p| p.author == *fp);
-    // A session's hello is in force until a later `bye` from the same session.
+    let participants: Vec<String> = snap
+        .participants
+        .iter()
+        .filter(|participant| participant.author == *fp)
+        .map(|participant| participant.session.clone())
+        .collect();
     let in_force = || {
-        theirs().filter(|h| h.envelope.kind == HELLO).filter(|h| {
-            !theirs().any(|b| {
-                b.envelope.kind == BYE
-                    && b.envelope.from == h.envelope.from
-                    && b.created_millis >= h.created_millis
-            })
+        participants.iter().filter_map(|handle| {
+            snap.posted
+                .iter()
+                .filter(|post| {
+                    post.author == *fp
+                        && post.envelope.from == *handle
+                        && post.envelope.kind == vox_agentcomms::envelope::HELLO
+                })
+                .max_by_key(|post| (post.created_millis, post.entry_hash))
         })
     };
     // Which machine each says it runs on (ADR-020 §4.9b): the node's own claim, said as one.
@@ -1311,35 +1397,11 @@ fn reach_of(
             }
         }
     }
-    let wakes: Vec<String> = in_force()
-        .map(|h| {
-            h.envelope
-                .data
-                .get(crate::wake::WAKE_KEY)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        })
-        .collect();
-    let mut parts = Vec::new();
-    if wakes.is_empty() {
-        parts.push("none of its sessions has announced itself in this room".to_owned());
+    let mut parts = vec![if participants.is_empty() {
+        "no current public participant has announced in this room".to_owned()
     } else {
-        let any = |w: &str| wakes.iter().any(|x| x == w);
-        parts.push(
-            if !urgent {
-                "not urgent, so it is read at its sessions' next turn"
-            } else if any("interrupt") {
-                "urgent may interrupt a session there"
-            } else if any("") {
-                "a hello there does not say whether it can be interrupted; it is read at the next \
-                 turn"
-            } else {
-                "urgent will not interrupt it; it is read at its sessions' next turn"
-            }
-            .to_owned(),
-        );
-    }
+        "public room delivery follows the recipient's local policy".to_owned()
+    }];
     if !machines.is_empty() {
         parts.push(format!("it says it runs on {}", machines.join(", ")));
     }
@@ -1365,7 +1427,7 @@ fn reach_of(
     }
     Reach {
         name: crate::ident::name_of(fp),
-        wakes,
+        participants,
         platforms,
         last_posted,
         you_trust,
@@ -1416,6 +1478,7 @@ fn seeded_attempt_id(
     snap: &coord::Snapshot,
     work: &str,
     session: &str,
+    source: &str,
     acquisition: [u8; 32],
 ) -> [u8; 32] {
     let Some(start) = snap.posted.iter().find(|p| p.entry_hash == acquisition) else {
@@ -1426,7 +1489,11 @@ fn seeded_attempt_id(
         .iter()
         .filter(|p| {
             p.author == snap.me
-                && p.envelope.from == session
+                && vox_core::node::public_participant::matches_own(
+                    session,
+                    source,
+                    &p.envelope.from,
+                )
                 && p.envelope.kind == vox_agentcomms::envelope::work::FAILED
                 && coord::work_of(&p.envelope) == Some(work)
                 && (p.created_millis, p.entry_hash) > (start.created_millis, start.entry_hash)
@@ -2395,9 +2462,12 @@ async fn request_history(
     before: Option<Digest32>,
     saved_request: Option<[u8; 16]>,
     private_peer: Option<Digest32>,
+    private_author: Option<Digest32>,
     gap: Option<[u8; 16]>,
 ) -> Result<vox_core::node::api::HistoryDemandStatus, AppError> {
-    use vox_core::node::api::{HistoryDemandAction as Action, HistoryDemandPhase as Phase};
+    use vox_core::node::api::{
+        HistoryDemandAction as Action, HistoryDemandPhase as Phase, PrivateHistorySelection,
+    };
     let chosen = match action {
         "newest" => Action::Newest,
         "private-recover" => Action::PrivateRecover {
@@ -2406,6 +2476,13 @@ async fn request_history(
                     "--history private-recover requires --history-peer FINGERPRINT".into(),
                 )
             })?,
+            selection: match (private_author, before) {
+                (Some(author), Some(entry)) => Some(PrivateHistorySelection::Before { author, entry }),
+                (None, None) => None,
+                _ => return Err(AppError::Usage(
+                    "--history private-recover requires --history-author AUTHOR and --before ENTRY together.".into(),
+                )),
+            },
         },
         "recover-session-gap" => Action::RecoverSessionGap {
             selector: gap.ok_or_else(|| {
@@ -2484,12 +2561,14 @@ pub async fn read(
     history_instance: Option<&str>,
     history_request: Option<&str>,
     history_peer: Option<&str>,
+    history_author: Option<&str>,
     history_gap: Option<&str>,
     tagged: &Tagged,
 ) -> Result<(), AppError> {
     let retained_instance = history_instance.map(parse_history_id).transpose()?;
     let retained_request = history_request.map(parse_history_id).transpose()?;
     let private_peer = history_peer.map(parse_cursor).transpose()?;
+    let private_author = history_author.map(parse_cursor).transpose()?;
     let gap = history_gap.map(|text| vox_core::node::api::parse_session_gap_selector(text)
         .ok_or_else(|| AppError::Usage("--history-gap requires the exact lowercase 32-hex-digit selector from the Session notice".into())))
         .transpose()?;
@@ -2500,10 +2579,22 @@ pub async fn read(
     if gap_action != gap.is_some() {
         return Err(AppError::Usage("Session gap actions require --history-gap SELECTOR; this selector is only for those actions.".into()));
     }
-    if private_peer.is_some() && history != Some("private-recover") {
+    if (private_peer.is_some() || private_author.is_some()) && history != Some("private-recover") {
         return Err(AppError::Usage(
             "Private history selectors require --history private-recover.".into(),
         ));
+    }
+    if history == Some("private-recover") {
+        if private_peer.is_none() {
+            return Err(AppError::Usage(
+                "--history private-recover requires --history-peer FINGERPRINT.".into(),
+            ));
+        }
+        if private_author.is_some() != before.is_some() {
+            return Err(AppError::Usage(
+                "--history private-recover requires --history-author AUTHOR and --before ENTRY together.".into(),
+            ));
+        }
     }
     if retained_instance.is_some() && !matches!(history, Some("status" | "cancel" | "resume")) {
         return Err(AppError::Usage(
@@ -2545,6 +2636,7 @@ pub async fn read(
             before,
             retained_request,
             private_peer,
+            private_author,
             gap,
         )
         .await
@@ -2576,18 +2668,19 @@ pub async fn read(
                 eprintln!("vox: history {:?}: {}", state.phase, state.detail);
             }
             Err(error) => {
-                // A failed network-history request must not erase or prevent cached reads.
-                eprintln!("vox: history request unavailable: {error}; showing cached messages");
+                // Failed peer requests leave cached messages intact; explicit recovery still reports failure.
                 if matches!(
                     action,
                     "status"
                         | "cancel"
                         | "resume"
+                        | "private-recover"
                         | "recover-session-gap"
                         | "acknowledge-session-gap"
                 ) {
                     return Err(error);
                 }
+                eprintln!("vox: history request unavailable: {error}; showing cached messages");
             }
         }
     }
@@ -3691,6 +3784,7 @@ struct Done {
     posting: coord::Posting,
     outcome: Option<Outcome>,
     session: String,
+    source: String,
     room: String,
     /// The room's id.
     cid: Digest32,
@@ -3705,7 +3799,7 @@ async fn run_op(
     room: &str,
     opts: &CoordOpts,
     kind: &str,
-    data: serde_json::Map<String, serde_json::Value>,
+    mut data: serde_json::Map<String, serde_json::Value>,
     body: String,
 ) -> Result<Done, AppError> {
     let session = coord::require_posting_session(paths, opts.session.as_deref())?;
@@ -3736,7 +3830,21 @@ async fn run_op(
     };
     let (mut client, cid, room_key) = open_room(paths, room).await?;
     vox_core::node::sessions::check_working_room(paths, &session, &cid).map_err(AppError::Usage)?;
+    let source = session;
+    let session = vox_core::node::public_participant::for_public_action(paths, &cid, &source)
+        .map_err(AppError::Usage)?;
     let snap = coord::participate(paths, &mut client, cid, &room_key, &session).await?;
+    coord::prepare_adoption(
+        &mut client,
+        cid,
+        &source,
+        &session,
+        kind,
+        &op,
+        &snap,
+        &mut data,
+    )
+    .await?;
     let before = data
         .get("resource")
         .and_then(|v| v.as_str())
@@ -3766,13 +3874,14 @@ async fn run_op(
     // recorded by `claim_resource`, once the room's members have answered (V210-168).
     if kind == claim::RENEW && outcome == Some(Outcome::Applied) {
         if let Some(resource) = draft.data.get("resource").and_then(|v| v.as_str()) {
-            crate::agent_hook::note_held(paths, &room_key, &session, resource);
+            crate::agent_hook::note_held(paths, &room_key, &source, resource);
         }
     }
     Ok(Done {
         posting,
         outcome,
         session,
+        source,
         room: room_key,
         cid,
         before,
@@ -4011,7 +4120,19 @@ pub async fn claim_resource(
     .await?;
     let me = Owner {
         author: done.posting.after.me,
-        session: done.session.clone(),
+        session: match done.posting.after.fold.resources.get(&resource) {
+            Some(State::Held { owner, .. })
+                if owner.author == done.posting.after.me
+                    && vox_core::node::public_participant::matches_own(
+                        &done.session,
+                        &done.source,
+                        &owner.session,
+                    ) =>
+            {
+                owner.session.clone()
+            }
+            _ => done.session.clone(),
+        },
     };
     // **Say whether it was won, and only once the room agrees** (V210-168). A claim is a post,
     // and this node folds it as won until a claim that crossed it arrives from another member:
@@ -4126,7 +4247,7 @@ pub async fn claim_resource(
         done.posting.after.fold.resources.get(&resource),
         Some(State::Held { owner, .. }) if *owner == me
     ) {
-        crate::agent_hook::note_held(paths, &done.room, &done.session, &resource);
+        crate::agent_hook::note_held(paths, &done.room, &done.source, &resource);
     }
     let unagreed_json: Vec<serde_json::Value> = unagreed
         .iter()
@@ -4567,7 +4688,11 @@ pub async fn handoff_resource(
     data.insert("to".into(), claim::b32(&to_fp).into());
     data.insert("ttl_secs".into(), ttl.into());
     if let Some(s) = to_session.filter(|s| !s.is_empty()) {
-        data.insert("to_session".into(), s.into());
+        let (mut client, cid, _) = open_room(paths, room).await?;
+        let handle = public_participant_of(&mut client, cid, &to_fp, s)
+            .await
+            .map_err(AppError::Usage)?;
+        data.insert("to_session".into(), handle.into());
     }
     let done = run_op(
         paths,
@@ -4659,14 +4784,25 @@ pub async fn renew_resource(
     let acquisition = {
         let (mut client, cid, _) = open_room(paths, room).await?;
         let snap = coord::snapshot(&mut client, cid).await?;
+        let handle = vox_core::node::public_participant::existing(paths, &cid, &session)
+            .map_err(AppError::Usage)?
+            .unwrap_or_default();
         let me = Owner {
             author: snap.me,
-            session: session.clone(),
+            session: handle,
         };
         match snap.fold.resources.get(resource) {
             Some(State::Held {
                 owner, acquisition, ..
-            }) if *owner == me => *acquisition,
+            }) if owner.author == me.author
+                && vox_core::node::public_participant::matches_own(
+                    &me.session,
+                    &session,
+                    &owner.session,
+                ) =>
+            {
+                *acquisition
+            }
             _ => {
                 return Err(AppError::Usage(format!(
                     "this session ({session}) does not hold {resource}, so there is \
@@ -4729,7 +4865,10 @@ pub async fn board(
 ) -> Result<(), AppError> {
     use vox_core::node::work_board::{Row, Section};
     let (mut client, cid, room_key) = open_room(paths, room).await?;
-    let session = coord::session(session).unwrap_or_default();
+    let source = coord::session(session).unwrap_or_default();
+    let session = vox_core::node::public_participant::existing(paths, &cid, &source)
+        .map_err(AppError::Usage)?
+        .unwrap_or_default();
     let first = board_page(&mut client, cid, Section::Claims, None).await?;
     let me = Owner {
         author: first.me,
@@ -4908,7 +5047,7 @@ pub async fn board(
     Ok(())
 }
 
-async fn board_page(
+pub(crate) async fn board_page(
     client: &mut vox_core::node::ipc::IpcClient,
     room: vox_core::hash::Digest32,
     section: vox_core::node::work_board::Section,

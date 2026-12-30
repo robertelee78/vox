@@ -275,6 +275,21 @@ fn general_state_key(ready: bool) -> Key {
     key[32] = u8::from(ready);
     key
 }
+fn participant_state_key(selector: u8) -> Key {
+    let mut key = hashed(&crate::hash::sha256(b"render-public-participants-v1"));
+    key[32] = selector;
+    key
+}
+fn participant_key(author: &Digest32, handle: &str, selector: u8) -> Key {
+    let mut key = hashed(&crate::hash::sha256_concat(&[
+        b"render-public-participant-v1\0",
+        author,
+        handle.as_bytes(),
+    ]));
+    key[32] = selector;
+    key
+}
+
 fn operation_key(author: &Digest32, op: &str, selector: u8) -> Key {
     let mut key = hashed(&crate::hash::sha256_concat(&[
         b"render-operation\0",
@@ -700,6 +715,59 @@ impl Write<'_, '_> {
         }
         Ok(())
     }
+    fn change_participant(
+        &mut self,
+        roots: &mut Roots,
+        row: &super::super::Rendered,
+        fact: Option<RenderFact>,
+    ) -> Result<()> {
+        let Ok(env) = vox_agentcomms::envelope::Envelope::parse(&row.text) else {
+            return Ok(());
+        };
+        if !vox_agentcomms::version::counts(&env) {
+            return Ok(());
+        }
+        let mut directory = Source::Batch(self.batch)
+            .number(
+                self.sek,
+                self.channel,
+                roots.filters,
+                &participant_state_key(0),
+            )?
+            .unwrap_or(0);
+        for selector in 0..=2 {
+            if (selector == 1 && env.kind != vox_agentcomms::envelope::HELLO)
+                || (selector == 2
+                    && env.data.get("claims").is_none()
+                    && env.data.get("vox").is_none())
+            {
+                continue;
+            }
+            let key = participant_key(&row.author, &env.from, selector);
+            let root = Source::Batch(self.batch)
+                .number(self.sek, self.channel, directory, &key)?
+                .unwrap_or(0);
+            // This derived tree is canonical-order, but its ranked minimum is arrival.
+            // A pinned query can descend to its newest eligible row without scanning
+            // later arrivals or retaining a mutable "latest" head.
+            let fact = fact.map(|fact| RenderFact {
+                epoch: row.arrival,
+                shown: 0,
+                ..fact
+            });
+            let root =
+                self.change_rendered(root, ordered((row.created_millis, row.entry_hash)), fact)?;
+            directory =
+                self.change_value(directory, key, (root != 0).then_some(Value::Number(root)))?;
+        }
+        roots.filters = self.change_value(
+            roots.filters,
+            participant_state_key(0),
+            (directory != 0).then_some(Value::Number(directory)),
+        )?;
+        Ok(())
+    }
+
     /// Queue renderer locators and concrete filter facts with their cache write.
     pub(crate) fn put_rendered(&mut self, row: &super::super::Rendered, shown: u64) -> Result<()> {
         let mut roots = self.render_roots()?;
@@ -777,6 +845,7 @@ impl Write<'_, '_> {
             )?;
         }
         self.change_operation(&mut roots.rendered, row, Some(fact))?;
+        self.change_participant(&mut roots.rendered, row, Some(fact))?;
         let author = hashed(&row.author);
         let n = Source::Batch(self.batch)
             .number(self.sek, self.channel, roots.rendered.authors, &author)?
@@ -856,6 +925,7 @@ impl Write<'_, '_> {
             self.change_filter(&mut roots.rendered, &filter, (display, *hash), true, None)?;
         }
         self.change_operation(&mut roots.rendered, &row, None)?;
+        self.change_participant(&mut roots.rendered, &row, None)?;
         let author = hashed(&row.author);
         let n = Source::Batch(self.batch)
             .number(self.sek, self.channel, roots.rendered.authors, &author)?
@@ -1357,6 +1427,18 @@ impl RenderView<'_> {
             &hashed(hash),
         )
     }
+    pub(crate) fn public_participants_ready(&self) -> Result<bool> {
+        match self.source().number(
+            self.order.read.sek,
+            self.order.read.channel,
+            self.roots().filters,
+            &participant_state_key(2),
+        )? {
+            None => Ok(false),
+            Some(1) => Ok(true),
+            Some(_) => Err(invalid("public participant readiness marker")),
+        }
+    }
     pub(crate) fn room_views_ready(&self) -> Result<bool> {
         match self.source().number(
             self.order.read.sek,
@@ -1466,6 +1548,145 @@ impl RenderView<'_> {
         };
         Ok((root, conflict))
     }
+    /// Enumerate retained public identities, returning at most their latest counted post
+    /// and latest hello at the requested arrival prefix. No public-history walk.
+    pub(crate) fn participant_next(
+        &self,
+        after: Option<Digest32>,
+        through: u64,
+    ) -> Result<Option<(Digest32, Vec<Digest32>)>> {
+        let read = &self.order.read;
+        if self.source().number(
+            read.sek,
+            read.channel,
+            self.roots().filters,
+            &participant_state_key(2),
+        )? != Some(1)
+        {
+            return Err(crate::error::Error::Profile(
+                crate::node::api::HISTORY_REFRESHING,
+            ));
+        }
+        let directory = self
+            .source()
+            .number(
+                read.sek,
+                read.channel,
+                self.roots().filters,
+                &participant_state_key(0),
+            )?
+            .unwrap_or(0);
+        let start = match after {
+            Some(after) => {
+                let mut key = hashed(&after);
+                key[32..].fill(u8::MAX);
+                let Some(next) = successor(key) else {
+                    return Ok(None);
+                };
+                next
+            }
+            None => [0; 64],
+        };
+        let (key, root) = match self
+            .source()
+            .first(read.sek, read.channel, directory, &start, 0)?
+        {
+            Some((key, Value::Number(root))) => (key, root),
+            None => return Ok(None),
+            _ => return Err(invalid("public participant directory value")),
+        };
+        if key[32..].iter().any(|byte| *byte != 0) {
+            return Err(invalid("public participant directory key"));
+        }
+        let digest: Digest32 = key[..32]
+            .try_into()
+            .map_err(|_| invalid("public participant key"))?;
+        let mut rows = Vec::with_capacity(3);
+        if let Some(hash) = self.participant_latest(root, through)? {
+            rows.push(hash);
+        }
+        for selector in 1..=2 {
+            let mut witness_key = key;
+            witness_key[32] = selector;
+            if let Some(witness) =
+                self.source()
+                    .number(read.sek, read.channel, directory, &witness_key)?
+            {
+                if let Some(hash) = self.participant_latest(witness, through)? {
+                    if !rows.contains(&hash) {
+                        rows.push(hash);
+                    }
+                }
+            }
+        }
+        Ok(Some((digest, rows)))
+    }
+
+    fn participant_latest(&self, root: u64, through: u64) -> Result<Option<Digest32>> {
+        fn descend(
+            view: &RenderView<'_>,
+            root: u64,
+            through: u64,
+            before: Option<&Key>,
+            depth: usize,
+        ) -> Result<Option<(Key, RenderFact)>> {
+            if root == 0 {
+                return Ok(None);
+            }
+            if depth > MAX_DEPTH {
+                return Err(invalid("public participant tree depth"));
+            }
+            let read = &view.order.read;
+            match view.source().page(read.sek, read.channel, root)? {
+                Page::Leaf(rows) => {
+                    for (key, value) in rows.into_iter().rev() {
+                        if before.is_some_and(|before| key >= *before) {
+                            continue;
+                        }
+                        match value {
+                            Value::Rendered(fact) if fact.cache <= through => {
+                                return Ok(Some((key, fact)))
+                            }
+                            Value::Rendered(_) => {}
+                            _ => return Err(invalid("public participant fact")),
+                        }
+                    }
+                }
+                Page::Ranked(children) => {
+                    for (index, (_, child, summary)) in children.iter().enumerate().rev() {
+                        // Branch keys are maxima, not minima. Only the preceding child's
+                        // maximum can prove this whole child is beyond an exclusive bound.
+                        if before
+                            .is_some_and(|before| index > 0 && children[index - 1].0 >= *before)
+                            || summary.earliest.0 > through
+                        {
+                            continue;
+                        }
+                        if let Some(found) = descend(view, *child, through, before, depth + 1)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+                _ => return Err(invalid("public participant ranked tree")),
+            }
+            Ok(None)
+        }
+        let mut before = None;
+        // Display-time expiry already has a bounded complete due set. Skip only those
+        // exact rows; persisted removals update the tree in the same transaction.
+        for _ in 0..=self.expired.len() {
+            let Some((key, _)) = descend(self, root, through, before.as_ref(), 0)? else {
+                return Ok(None);
+            };
+            let hash = order_key(key)?.1;
+            if !self.expired(&hash) {
+                return Ok(Some(hash));
+            }
+            before = Some(key);
+        }
+        Err(invalid("public participant expiry selection"))
+    }
+
     pub(crate) fn operation_next(
         &self,
         root: u64,
@@ -1708,7 +1929,11 @@ impl EntryIndex {
             roots.rendered.filters,
             &general_state_key(true),
         )? {
-            Some(1) => return Ok(false),
+            Some(1) => {
+                drop(writer);
+                drop(batch);
+                return self.advance_public_participants(store, sek, channel);
+            }
             Some(_) => return Err(invalid("room view readiness marker")),
             None => {}
         }
@@ -1839,6 +2064,101 @@ impl EntryIndex {
             roots.rendered.filters = writer.change_value(
                 roots.rendered.filters,
                 general_state_key(true),
+                Some(Value::Number(1)),
+            )?;
+        }
+        writer.set_render_roots(roots)?;
+        writer.seal()?;
+        batch.commit()?;
+        self.committed();
+        // Even completing General leaves the new participant selector one fair turn.
+        Ok(true)
+    }
+
+    /// Upgrade only derived public selection metadata, in the existing fair maintenance
+    /// budget. Original signed rows/cache bodies/roots formats are never rewritten.
+    fn advance_public_participants(
+        &self,
+        store: &Store,
+        sek: &Sek,
+        channel: &Digest32,
+    ) -> Result<bool> {
+        let mut batch = store.batch()?;
+        batch.derived();
+        let mut writer = self.write(&mut batch, sek, channel)?;
+        let mut roots = writer.render_roots()?;
+        if Source::Batch(writer.batch).number(
+            sek,
+            channel,
+            roots.rendered.filters,
+            &participant_state_key(2),
+        )? == Some(1)
+        {
+            return Ok(false);
+        }
+        let mut after = Source::Batch(writer.batch).number(
+            sek,
+            channel,
+            roots.rendered.filters,
+            &participant_state_key(1),
+        )?;
+        let mut bytes = 0usize;
+        let mut pending = true;
+        for _ in 0..PROMOTION_ENTRIES {
+            let start = match after {
+                Some(arrival) => match successor(ordered((arrival, [u8::MAX; 32]))) {
+                    Some(key) => key,
+                    None => {
+                        pending = false;
+                        break;
+                    }
+                },
+                None => [0; 64],
+            };
+            let (key, fact) = match Source::Batch(writer.batch).first(
+                sek,
+                channel,
+                roots.rendered.arrival,
+                &start,
+                0,
+            )? {
+                Some((key, Value::Rendered(fact))) => (key, fact),
+                None => {
+                    pending = false;
+                    break;
+                }
+                _ => return Err(invalid("public participant arrival fact")),
+            };
+            let (arrival, hash) = order_key(key)?;
+            let opened = Source::Batch(writer.batch)
+                .open(sek, channel, SegmentKind::PlaintextCache, fact.cache)?
+                .ok_or(invalid("public participant cache missing"))?;
+            if bytes != 0 && bytes.saturating_add(opened.len()) > PROMOTION_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(opened.len());
+            let super::super::CacheRow::Text(row) = super::super::parse_cache(&opened)? else {
+                return Err(invalid("public participant cache kind"));
+            };
+            if row.entry_hash != hash || fact.cache != arrival {
+                return Err(invalid("public participant cache locator"));
+            }
+            writer.change_participant(&mut roots.rendered, &row, Some(fact))?;
+            after = Some(arrival);
+        }
+        roots.rendered.filters = writer.change_value(
+            roots.rendered.filters,
+            participant_state_key(1),
+            if pending {
+                after.map(Value::Number)
+            } else {
+                None
+            },
+        )?;
+        if !pending {
+            roots.rendered.filters = writer.change_value(
+                roots.rendered.filters,
+                participant_state_key(2),
                 Some(Value::Number(1)),
             )?;
         }

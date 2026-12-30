@@ -4337,9 +4337,10 @@ impl CoreHandle for DaemonCore {
                     || self.session_instance != Some(instance)
                     || !self.session_gap.as_ref().is_some_and(|gap| {
                         gap.revision == revision
-                            && gap.status.action().is_some_and(|(action, saved)| {
-                                action == expected && *saved == selector
-                            })
+                            && gap
+                                .status
+                                .actions()
+                                .any(|(action, saved)| action == expected && *saved == selector)
                     })
                 {
                     return CommandStatus::Said(
@@ -4797,6 +4798,20 @@ impl CoreHandle for DaemonCore {
                     Some(Err(error)) => return CommandStatus::Said(error.to_string()),
                     None => return CommandStatus::NotConnected,
                 };
+                match until_stopped(
+                    &self.rt,
+                    &self.stop,
+                    crate::room_cli::announce_post_origin(
+                        &paths,
+                        &mut conn.client,
+                        channel_id,
+                        &text,
+                    ),
+                ) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => return CommandStatus::Said(error.to_string()),
+                    None => return CommandStatus::NotConnected,
+                }
                 // A link card, fetched by this node (ADR-028 F-10).
                 let status = self.send(Request::Post {
                     channel_id,

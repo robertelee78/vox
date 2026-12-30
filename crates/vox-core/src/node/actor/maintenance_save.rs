@@ -105,11 +105,6 @@ pub(super) enum Saved {
     Checkpoint(AppendSaved),
     Session(pending_session::SessionSaved),
     SessionPrelude(pending_session::SessionWrite),
-    SessionOutbound {
-        package: Option<crate::node::keypackage::KeyPackage>,
-        removal_generation: u64,
-        reservation: Option<crate::node::prekeys::OneTimeReservation>,
-    },
     Consent(consent_save::Effect),
     Trust(crate::node::channel::pending_trust::TrustSaved),
     Private(private_save::Saved),
@@ -224,6 +219,7 @@ impl Continuation {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // One retained slot; keep its sub-kilobyte package work inline.
 enum Prepared {
     Projection(Box<session_projection::PendingProjection>),
     Retention(Box<pending_retention::PendingRetention>),
@@ -270,7 +266,7 @@ impl Work {
         channel: &mut ChannelState,
         store: &Arc<Store>,
         owner: Arc<()>,
-        holders: &BTreeSet<Digest32>,
+        private: Option<&PrivateServing>,
         now: crate::time::Ms,
         fresh: crate::time::Ms,
     ) -> crate::error::Result<Prepared> {
@@ -300,13 +296,22 @@ impl Work {
                 .map_or(Prepared::Unavailable, |work| {
                     Prepared::Checkpoint(Box::new(work))
                 }),
-            Self::Session(work) => Prepared::Session(
-                session_save::Work::new(work).prepare(channel, store, owner, holders, now)?,
-            ),
-            Self::DirectSession(work) => Prepared::Session(
-                session_save::Work::direct_append(work)
-                    .prepare(channel, store, owner, holders, now)?,
-            ),
+            Self::Session(work) => Prepared::Session(session_save::Work::new(work).prepare(
+                channel,
+                store,
+                owner,
+                private.ok_or(Error::AtRestLocked)?,
+                now,
+            )?),
+            Self::DirectSession(work) => {
+                Prepared::Session(session_save::Work::direct_append(work).prepare(
+                    channel,
+                    store,
+                    owner,
+                    private.ok_or(Error::AtRestLocked)?,
+                    now,
+                )?)
+            }
             Self::Consent(work) => work
                 .prepare(channel, store, owner, now)?
                 .map_or(Prepared::Unavailable, |work| {
@@ -371,13 +376,6 @@ struct Receipt {
 impl Completed {
     fn mark_package_receipts(&self, continuation: &mut Continuation) {
         match (self, continuation) {
-            (Self::Session(done), Continuation::Session(next)) => {
-                if done.package_confirmed() {
-                    next.mark_confirmed_package();
-                } else if done.package_unconfirmed() {
-                    next.mark_unconfirmed_package();
-                }
-            }
             (Self::Session(done), Continuation::Consent(next)) => {
                 if done.package_confirmed() {
                     next.mark_confirmed_package();
@@ -495,15 +493,6 @@ impl Saved {
         match saved {
             session_save::Saved::Session(saved) => Self::Session(saved),
             session_save::Saved::Prelude(write) => Self::SessionPrelude(write),
-            session_save::Saved::OutboundPackage {
-                package,
-                removal_generation,
-                reservation,
-            } => Self::SessionOutbound {
-                package,
-                removal_generation,
-                reservation,
-            },
         }
     }
 }
@@ -626,7 +615,6 @@ fn outcome(result: &crate::error::Result<Saved>) -> Outcome {
             Outcome::Appended(*hash)
         }
         Ok(Saved::SessionPrelude(_)) => Outcome::Failed(Fault::ChannelNotOpen),
-        Ok(Saved::SessionOutbound { .. }) => Outcome::Failed(Fault::ChannelNotOpen),
         Ok(Saved::Consent(consent_save::Effect::Publication {
             result: Err(error), ..
         })) => Outcome::Failed(fault_of(error)),
@@ -844,7 +832,7 @@ impl Node {
             Continuation::Governance(next) => next.now(),
             _ => None,
         };
-        let holders = self.drive_holders();
+        let private = self.serving.private();
         let epoch = self.delivery_epoch;
         let mut attachment = self.pairwise_epoch.subscribe();
         #[cfg(feature = "test-knobs")]
@@ -1006,7 +994,7 @@ impl Node {
                             &mut channel,
                             &held.store,
                             worker_owner,
-                            &holders,
+                            private.as_deref(),
                             preparation_now.unwrap_or(fresh),
                             fresh,
                         )?;
@@ -1453,25 +1441,6 @@ impl Node {
                 let saved = result.and_then(|saved| match saved {
                     Saved::Session(saved) => Ok(session_save::Saved::Session(saved)),
                     Saved::SessionPrelude(write) => Ok(session_save::Saved::Prelude(write)),
-                    Saved::SessionOutbound {
-                        package,
-                        removal_generation,
-                        reservation,
-                    } => Ok(session_save::Saved::OutboundPackage {
-                        package,
-                        removal_generation,
-                        reservation,
-                    }),
-                    Saved::Packages(package_save::Saved::SealedOutbound {
-                        package,
-                        reservation,
-                        removal_generation,
-                        ..
-                    }) => Ok(session_save::Saved::OutboundPackage {
-                        package,
-                        removal_generation,
-                        reservation,
-                    }),
                     Saved::Unavailable => {
                         Err(Error::Profile("Session save is waiting for its room"))
                     }

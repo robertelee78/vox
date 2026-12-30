@@ -80,6 +80,7 @@ impl ChannelState {
     pub(crate) fn attention(
         &mut self,
         store: &Store,
+        paths: &crate::node::paths::Paths,
         owner: Digest32,
         expected_instance: Option<[u8; 16]>,
         operation: Operation,
@@ -181,8 +182,19 @@ impl ChannelState {
         {
             return Err("attention selection changed; refresh and retry".into());
         }
+        let public_handle =
+            crate::node::public_participant::existing(paths, &self.channel_id, &recipient.session)?
+                .unwrap_or_default();
         if let Operation::Scan { harness, route, .. } = &operation {
-            return self.scan_attention(store, owner, &recipient, harness, *route, now);
+            return self.scan_attention(
+                store,
+                owner,
+                &recipient,
+                &public_handle,
+                harness,
+                *route,
+                now,
+            );
         }
         if let (Operation::Page(query), Some(resource)) = (&operation, &page_resource) {
             let mut page = resource
@@ -309,6 +321,7 @@ impl ChannelState {
                                 store,
                                 owner,
                                 &recipient,
+                                &public_handle,
                                 &notice.row,
                                 &env,
                                 now,
@@ -316,9 +329,15 @@ impl ChannelState {
                     }
                     Operation::Received { .. } | Operation::Observed(_) => existing[index],
                     Operation::Begin { .. } => true,
-                    Operation::Admit { .. } => {
-                        self.attention_eligible(store, owner, &recipient, &notice.row, &env, now)?
-                    }
+                    Operation::Admit { .. } => self.attention_eligible(
+                        store,
+                        owner,
+                        &recipient,
+                        &public_handle,
+                        &notice.row,
+                        &env,
+                        now,
+                    )?,
                     _ => env.is_ordinary_conversation() || env.urgent,
                 } {
                     readable.push((*hash, notice.row.arrival, env.urgent));
@@ -480,11 +499,13 @@ impl ChannelState {
             _ => Err("unexpected attention source answer".into()),
         }
     }
+    #[allow(clippy::too_many_arguments)] // One bounded scan retains its exact recipient and public routing scope.
     fn scan_attention(
         &mut self,
         store: &Store,
         owner: Digest32,
         recipient: &Recipient,
+        public_handle: &str,
         harness: &str,
         route: Option<Digest32>,
         now: u64,
@@ -516,9 +537,15 @@ impl ChannelState {
         let owner_text = crate::node::link::b32_encode(&owner);
         let participant = |row: &crate::node::api::MessageRow| {
             Envelope::parse(&row.text).is_ok_and(|env| {
-                (row.author == owner && (env.from.is_empty() || env.from == recipient.session))
+                (row.author == owner
+                    && (env.from.is_empty()
+                        || crate::node::public_participant::matches_own(
+                            public_handle,
+                            &recipient.session,
+                            &env.from,
+                        )))
                     || (!env.to.is_empty()
-                        && env.is_addressed_to_session(&owner_text, &recipient.session))
+                        && env.is_addressed_to_session(&owner_text, public_handle))
             })
         };
         let audience_after = audience_work.as_ref().map(|(after, _)| *after);
@@ -590,7 +617,13 @@ impl ChannelState {
                 // The Session's own reply, of any type, answers the wake it names (V210-121);
                 // only an `answer` answers a request (RA-7). The post path settled the wake as
                 // it accepted the reply (`Operation::Replied`); this settles any it could not.
-                if row.author == owner && env.from == recipient.session {
+                if row.author == owner
+                    && crate::node::public_participant::matches_own(
+                        public_handle,
+                        &recipient.session,
+                        &env.from,
+                    )
+                {
                     if let Some(source) = env
                         .re
                         .as_deref()
@@ -602,9 +635,17 @@ impl ChannelState {
                         }
                     }
                 }
-                let addressed = !env.to.is_empty()
-                    && env.is_addressed_to_session(&owner_text, &recipient.session);
-                if self.attention_eligible(store, owner, recipient, &row, &env, now)? {
+                let addressed =
+                    !env.to.is_empty() && env.is_addressed_to_session(&owner_text, public_handle);
+                if self.attention_eligible(
+                    store,
+                    owner,
+                    recipient,
+                    public_handle,
+                    &row,
+                    &env,
+                    now,
+                )? {
                     if let Some(root) = env
                         .thread
                         .as_deref()
@@ -768,26 +809,34 @@ impl ChannelState {
 }
 
 impl ChannelState {
+    #[allow(clippy::too_many_arguments)] // Eligibility uses the same authenticated owner/recipient/routing inputs.
     fn attention_eligible(
         &mut self,
         store: &Store,
         owner: Digest32,
         recipient: &Recipient,
+        public_handle: &str,
         row: &crate::node::api::MessageRow,
         env: &vox_agentcomms::envelope::Envelope,
         now: u64,
     ) -> std::result::Result<bool, String> {
-        if row.author == owner && env.from == recipient.session {
+        if row.author == owner
+            && crate::node::public_participant::matches_own(
+                public_handle,
+                &recipient.session,
+                &env.from,
+            )
+        {
             return Ok(false);
         }
         let owner_text = crate::node::link::b32_encode(&owner);
         let addressed =
-            !env.to.is_empty() && env.is_addressed_to_session(&owner_text, &recipient.session);
+            !env.to.is_empty() && env.is_addressed_to_session(&owner_text, public_handle);
         if env.is_ordinary_conversation() && (env.to.is_empty() || addressed) {
             return Ok(true);
         }
         let (hops, spoke, answers) = if env.re.is_some() {
-            self.attention_reply_context(store, owner, &recipient.session, env, now)?
+            self.attention_reply_context(store, owner, public_handle, &recipient.session, env, now)?
         } else {
             (env.hops, false, false)
         };
@@ -812,6 +861,7 @@ impl ChannelState {
         store: &Store,
         owner: Digest32,
         session: &str,
+        source: &str,
         envelope: &vox_agentcomms::envelope::Envelope,
         now: u64,
     ) -> std::result::Result<(u32, bool, bool), String> {
@@ -837,7 +887,9 @@ impl ChannelState {
             let Ok(parent) = Envelope::parse(&row.text) else {
                 break;
             };
-            if row.author == owner && parent.from == session {
+            if row.author == owner
+                && crate::node::public_participant::matches_own(session, source, &parent.from)
+            {
                 spoke = true;
                 if depth == 1 && !parent.to.is_empty() {
                     answers = true;

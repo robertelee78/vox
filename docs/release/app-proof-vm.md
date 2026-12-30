@@ -57,6 +57,24 @@ scripts/app-proofs.sh FirstRunProof/testANewPersonMakesTheirNodeAndARoomInTheApp
 VOX_PROOF_FROM=6 scripts/app-proofs.sh FirstRunProof
 ```
 
+Selected Sessions journey steps run alone with `VOX_PROOF_STEP`. `private-history` proves, in the app,
+that Cancel is offered and enabled beside a stopped author's pending recovery request, shows
+cancelled, and still shows cancelled after the author resumes and sends a fresh prompt (the user
+outcome; late-poll orderings are not controlled). It builds the ADR-059
+authority candidate into the embedded node and every `vox` of the run, in target directories
+of their own; an unset `XCFRAMEWORK_FEATURES` builds what ships, and the guest runner passes it
+on from the host:
+
+```sh
+XCFRAMEWORK_FEATURES=authority-candidate VOX_PROOF_STEP=private-history \
+    scripts/app-proofs.sh FirstRunProof/testSessionsAreDrivenWhereTheyAreShown
+```
+
+Use `VOX_PROOF_STEP=private-history-before` with the same command for bounded author recovery:
+the reader holds older Sessions, misses an ended Session, then receives a newer current Session.
+Recovering from that newer Session must expose the missed Session's original prompt. This does
+not establish complete older-history coverage.
+
 For a deliberate physical-host run, name it explicitly:
 
 ```sh

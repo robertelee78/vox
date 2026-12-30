@@ -7,9 +7,10 @@ files either way. Vox writes it from the harness itself, not from the model. A r
 at it has none: `claude -p` (or the Agent SDK), `codex exec`, `opencode run`. Nobody is there to
 follow or drive.
 
-Only the members a session's node trusts with **drive** see inside its Session. A read-only
-viewer may have no selectable metadata row; a missing row is not proof that the harness ended.
-When Drive is taken back, private queries refuse and the app retires the selected private surface.
+Only the author and the members its node trusts with **drive** see its Session, including its
+existence and metadata. A read-only viewer sees no Session row; a missing row is not proof that
+the harness ended. When Drive is taken back, the row disappears, private queries and actions
+answer as for an unknown Session, and the app retires the selected private surface.
 Revocation cannot erase what someone already copied. Your own Session is seen by the members your node trusts with drive, and they may steer you
 from it: text typed into your session from Vox reaches you as typed input, and your turn shows who
 typed it. Whether you hold drive over a Session, how automatic local trust applies, and when a manual
