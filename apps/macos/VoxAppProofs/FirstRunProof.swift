@@ -5008,18 +5008,12 @@ final class FirstRunProof: XCTestCase {
             guard aliceHolds(fresh).read().holds else {
                 throw Apparatus("staging not achieved: alice did not receive omp-owner's fresh prompt within 60 s: \(aliceHolds(fresh).read().said)")
             }
+            // Recovery pins the older window. Use the normal Focus Timeline → End action,
+            // not the reload control, which is offered only after a protected-read failure.
+            ui.typeKey("t", modifierFlags: [.command, .control])
+            ui.typeKey(.end, modifierFlags: [])
             let freshKey = Key.showing(fresh)
-            let shownUntil = Date().addingTimeInterval(60)
-            var reloaded = false
-            while locate(ui, freshKey) == nil && Date() < shownUntil {
-                // A held window does not move for later output: the app offers a reload, as a person sees it.
-                if !reloaded, locate(ui, Key.id("session-reload-newest")) != nil {
-                    reloaded = tap(ui, Key.id("session-reload-newest"), "Reload newest activity in omp-owner's Session")
-                    continue
-                }
-                Thread.sleep(forTimeInterval: 0.25)
-            }
-            guard present(ui, freshKey, timeout: 5,
+            guard present(ui, freshKey, timeout: 60,
                           "the author's fresh prompt must show in the same selected Session",
                           premise: aliceHolds(fresh)) else { return }
             guard let finalSaid = words(ui, outcomeKey, timeout: 15,
