@@ -1,13 +1,16 @@
 //! Private serving uses the same compact permission view as receive/replay. Continuity and
 //! the first donor incarnation save run on the native owner, never under the room lock.
+//! An excluded recipient's own Denial is a read alone: it is captured under the room lock
+//! ([`ChannelState::capture_denied`]) and verified off it with the same checks.
 use super::*;
 #[cfg(feature = "authority-candidate")]
 use crate::log::history::SignedEntryKind;
-use crate::node::channel::private_policy::{Body as PolicyBody, Permission};
+use crate::node::channel::private_policy::{Body as PolicyBody, Permission, VerifiedControl};
 use crate::node::channel::session_projection::private_controls::{self, Slot};
 use crate::node::history_budget::BufferCharge;
 use crate::node::sessionstream::scoped;
 use crate::node::sessionstream::{MAX_PAGE, PAGE_RECORDS};
+use crate::node::store::Snapshot;
 
 pub(super) struct ScopedServing {
     ask: scoped::Ask,
@@ -25,6 +28,197 @@ pub(crate) struct ScopedPage {
     pub(crate) removal_generation: u64,
     pub(crate) expiring: Option<crate::node::sessionstream::Expiring>,
     pub(crate) charge: BufferCharge,
+}
+
+/// A page with nothing in it yet. An excluded recipient's answer fills in `policy` alone.
+fn empty_page(room: Digest32, epoch: u64, author: Digest32) -> scoped::Page {
+    scoped::Page {
+        room,
+        epoch,
+        author,
+        policy: None,
+        deliveries: Vec::new(),
+        records: Vec::new(),
+        floors: Vec::new(),
+        head: None,
+        sources: Vec::new(),
+        next: Vec::new(),
+        complete: false,
+        current_signature: None,
+    }
+}
+
+/// The public room facts a scoped page's principals are checked under: this node, the asking
+/// peer and the author, each a current member of the settled room this node has not left.
+/// Nothing private: no Drive state, Session index or history. `serve_scoped` borrows its
+/// captured upgrade's; an excluded recipient's own Denial is verified against the one
+/// [`Denied`] captures under the room lock, off that lock. Both run these same checks.
+pub(crate) struct ScopedPrincipals<'a> {
+    room: Digest32,
+    epoch: u64,
+    me: Digest32,
+    settled: bool,
+    me_left: bool,
+    /// Membership incarnation by current member; `removed` holds the removed ones.
+    memberships: &'a BTreeMap<Digest32, u64>,
+    removed: &'a BTreeSet<Digest32>,
+}
+
+impl ScopedPrincipals<'_> {
+    fn membership(&self, id: &Digest32) -> Option<u64> {
+        (!self.removed.contains(id))
+            .then(|| self.memberships.get(id).copied())
+            .flatten()
+    }
+
+    /// The room is settled, this node has not left it, and this node, the peer and the
+    /// author are its current, unremoved members.
+    fn admit(&self, peer: &Digest32, author: &Digest32) -> Result<()> {
+        let refused = || Error::StreamRefused("private Session room unavailable");
+        if self.me_left
+            || !self.settled
+            || self.removed.contains(&self.me)
+            || self.removed.contains(peer)
+            || self.removed.contains(author)
+            || !self.memberships.contains_key(&self.me)
+            || !self.memberships.contains_key(peer)
+            || !self.memberships.contains_key(author)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    /// The author's Current state for this node.
+    fn current(
+        &self,
+        snapshot: &Snapshot,
+        sek: &Sek,
+        ask: &scoped::Ask,
+    ) -> Result<Option<private_controls::Saved>> {
+        private_controls::read(
+            snapshot,
+            sek,
+            &self.room,
+            Slot::Current {
+                author: ask.author,
+                recipient: self.me,
+            },
+        )
+    }
+
+    /// Whether `state` is this room's, this epoch's, the asked author's, at that author's
+    /// current membership.
+    fn binds(&self, state: &VerifiedControl, ask: &scoped::Ask) -> bool {
+        state.room == self.room
+            && state.epoch == self.epoch
+            && state.author == ask.author
+            && self.membership(&state.author) == Some(state.author_membership)
+    }
+
+    /// An excluded peer can request only its own original denial from the author, never a
+    /// State's remaining holder inventory. The Denial is read from its slot and is current
+    /// only as this epoch's, under the membership the Current state names, no newer than that
+    /// state, and for this recipient at its current membership. Other holder changes can
+    /// advance State without replacing this recipient's original denial. A future denial is
+    /// never current.
+    fn denial(
+        &self,
+        snapshot: &Snapshot,
+        sek: &Sek,
+        state: &VerifiedControl,
+        ask: &scoped::Ask,
+        peer: &Digest32,
+    ) -> Result<VerifiedControl> {
+        let refused = || Error::StreamRefused("private Session room unavailable");
+        if !matches!(ask.selection, scoped::Selection::Policy) || ask.author != self.me {
+            return Err(refused());
+        }
+        let denial = private_controls::read(
+            snapshot,
+            sek,
+            &self.room,
+            Slot::Denial {
+                author: ask.author,
+                recipient: *peer,
+            },
+        )?
+        .ok_or_else(refused)?;
+        if denial.control.epoch != self.epoch
+            || denial.control.author_membership != state.author_membership
+            || denial.control.revision > state.revision
+            || !matches!(&denial.control.body, PolicyBody::Denial {
+                recipient, membership: admitted,
+            } if *recipient == *peer && self.membership(peer) == Some(*admitted))
+        {
+            return Err(refused());
+        }
+        Ok(denial.control)
+    }
+}
+
+/// What an excluded recipient's own Denial is verified against off the room lock: the public
+/// room facts above for this node, the peer and the author (this node) alone, with the room's
+/// key reader. No Drive state, Session index, history or pending write is captured or reserved.
+pub(crate) struct Denied {
+    room: Digest32,
+    epoch: u64,
+    me: Digest32,
+    settled: bool,
+    me_left: bool,
+    removal_generation: u64,
+    sek: WeakSek,
+    memberships: BTreeMap<Digest32, u64>,
+    removed: BTreeSet<Digest32>,
+}
+
+impl Denied {
+    /// Verify with the one Denial verifier `serve_scoped` runs, then the excluded recipient's
+    /// own rule: the revision its ask claims is not beyond its Denial's. The answer carries
+    /// that Denial alone, under the author's exact Current state stamp for the emission fence.
+    pub(crate) fn denial(
+        self,
+        store: &Store,
+        ask: scoped::Ask,
+        peer: Digest32,
+        charge: BufferCharge,
+    ) -> Result<ScopedPage> {
+        let refused = || Error::StreamRefused("private Session room unavailable");
+        self.sek.with(|sek| {
+            governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
+            let principals = ScopedPrincipals {
+                room: self.room,
+                epoch: self.epoch,
+                me: self.me,
+                settled: self.settled,
+                me_left: self.me_left,
+                memberships: &self.memberships,
+                removed: &self.removed,
+            };
+            principals.admit(&peer, &ask.author)?;
+            let snapshot = store.snapshot()?;
+            let current = principals
+                .current(&snapshot, sek, &ask)?
+                .ok_or_else(refused)?;
+            if !principals.binds(&current.control, &ask) {
+                return Err(refused());
+            }
+            let denial = principals.denial(&snapshot, sek, &current.control, &ask, &peer)?;
+            if ask.policy > denial.revision {
+                return Err(Error::StreamRefused("private author unavailable"));
+            }
+            let mut page = empty_page(self.room, self.epoch, ask.author);
+            page.policy = Some(denial.wire());
+            Ok(ScopedPage {
+                page,
+                ask,
+                policy_stamp: current.stamp,
+                removal_generation: self.removal_generation,
+                expiring: None,
+                charge,
+            })
+        })
+    }
 }
 
 /// One image request naming this node's own sealed Session record: admitted only for the
@@ -102,6 +296,62 @@ impl ChannelState {
         )
     }
 
+    /// Capture under the room lock for the off-lock serve of an excluded recipient's own
+    /// Denial ([`Denied::denial`]): the public probe, then exactly the membership facts
+    /// `capture_private_component` takes for this node, the peer and the asked author, at the
+    /// author membership the ask names. Nothing else of the room crosses the lock.
+    pub(crate) fn capture_denied(
+        &self,
+        store: &Store,
+        room: Digest32,
+        epoch: u64,
+        peer: &Digest32,
+        ask: &scoped::Ask,
+    ) -> Result<Denied> {
+        let removal_generation = self.prepare_scoped_probe(store, room, epoch, peer)?;
+        if self.scoped_membership(ask.author) != Some(ask.author_membership) {
+            return Err(Error::StreamRefused("private author membership changed"));
+        }
+        let snapshot = store.snapshot()?;
+        let view = governance::View::pinned(
+            &snapshot,
+            &self.sek,
+            &self.channel_id,
+            self.genesis.creator_pubkey().fingerprint(),
+            self.now_hint,
+        )?;
+        let mut removed = BTreeSet::new();
+        for id in [self.me(), *peer, ask.author] {
+            if view.is_member_removed(&id)? {
+                removed.insert(id);
+            }
+        }
+        governance::check_removal_generation(
+            store,
+            &self.sek,
+            &self.channel_id,
+            removal_generation,
+        )?;
+        let memberships = [self.me(), *peer, ask.author]
+            .into_iter()
+            .filter(|id| {
+                self.authors.contains_key(id) && !self.has_left(id) && !removed.contains(id)
+            })
+            .map(|id| (id, self.admission(&id).0))
+            .collect();
+        Ok(Denied {
+            room,
+            epoch,
+            me: self.me(),
+            settled: self.settled,
+            me_left: self.has_left(&self.me()),
+            removal_generation,
+            sek: self.sek.reader(),
+            memberships,
+            removed,
+        })
+    }
+
     /// Check the room and peer preconditions for a private media request.
     pub(crate) fn prepare_pending_private_admission(
         &mut self,
@@ -142,85 +392,34 @@ impl PendingUpgrade {
         } = serving;
         let refused = || Error::StreamRefused("private Session room unavailable");
         governance::check_removal_generation(store, sek, &self.room, self.removal_generation)?;
-        if self.me_left
-            || !self.settled
-            || self.removed.contains(&self.me)
-            || self.removed.contains(&peer)
-            || self.removed.contains(&ask.author)
-            || !self.memberships.contains_key(&self.me)
-            || !self.memberships.contains_key(&peer)
-            || !self.memberships.contains_key(&ask.author)
-        {
-            return Err(refused());
-        }
-        let snapshot = store.snapshot()?;
-        let current = private_controls::read(
-            &snapshot,
-            sek,
-            &self.room,
-            Slot::Current {
-                author: ask.author,
-                recipient: self.me,
-            },
-        )?
-        .ok_or_else(refused)?;
-        let state = &current.control;
-        let membership = |id: &Digest32| {
-            (!self.removed.contains(id))
-                .then(|| self.memberships.get(id).copied())
-                .flatten()
-        };
-        let mut page = scoped::Page {
+        let principals = ScopedPrincipals {
             room: self.room,
             epoch: self.epoch,
-            author: ask.author,
-            policy: None,
-            deliveries: Vec::new(),
-            records: Vec::new(),
-            floors: Vec::new(),
-            head: None,
-            sources: Vec::new(),
-            next: Vec::new(),
-            complete: false,
-            current_signature: None,
+            me: self.me,
+            settled: self.settled,
+            me_left: self.me_left,
+            memberships: &self.memberships,
+            removed: &self.removed,
         };
-        let state_bound = state.room == self.room
-            && state.epoch == self.epoch
-            && state.author == ask.author
-            && membership(&state.author) == Some(state.author_membership);
-        if !state_bound {
+        principals.admit(&peer, &ask.author)?;
+        let snapshot = store.snapshot()?;
+        let current = principals
+            .current(&snapshot, sek, &ask)?
+            .ok_or_else(refused)?;
+        let state = &current.control;
+        let membership = |id: &Digest32| principals.membership(id);
+        let mut page = empty_page(self.room, self.epoch, ask.author);
+        if !principals.binds(state, &ask) {
             return Err(refused());
         }
         let carrier = state.current_holder(&self.me, membership);
         let recipient = state.current_holder(&peer, membership);
         if !carrier || !recipient || (ask.author == self.me && !holder) {
-            // An excluded peer can request only its own original denial from the
-            // author. Never return a State's remaining holder inventory.
-            if !matches!(ask.selection, scoped::Selection::Policy) || ask.author != self.me {
-                return Err(refused());
-            }
-            let denial = private_controls::read(
-                &snapshot,
-                sek,
-                &self.room,
-                Slot::Denial {
-                    author: ask.author,
-                    recipient: peer,
-                },
-            )?
-            .ok_or_else(refused)?;
-            // Other holder changes can advance State without replacing this
-            // recipient's original denial. A future denial is never current.
-            if denial.control.epoch != self.epoch
-                || denial.control.author_membership != state.author_membership
-                || denial.control.revision > state.revision
-                || !matches!(&denial.control.body, PolicyBody::Denial {
-                    recipient, membership: admitted,
-                } if *recipient == peer && membership(&peer) == Some(*admitted))
-            {
-                return Err(refused());
-            }
-            page.policy = Some(denial.control.wire());
+            page.policy = Some(
+                principals
+                    .denial(&snapshot, sek, state, &ask, &peer)?
+                    .wire(),
+            );
             return Ok(ScopedPage {
                 page,
                 ask,

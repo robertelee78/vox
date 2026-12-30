@@ -3,9 +3,10 @@
 //! the node's Drive holders, secret-work lease and policy authority from what the actor last
 //! published (`PrivateServing`). The author-scoped native serve keeps current policy ahead of
 //! every record lookup, the original per-record verifier and expiry, and the room's existing
-//! pending-write owner. Every physical answer checks the exact original policy, removal
-//! generation and keyring incarnation. Obsolete private frames are refused; public history
-//! is independent. The actor's turn is never taken.
+//! pending-write owner. An excluded recipient's own Denial is the one answer that reserves no
+//! pending write (`denial_page`), so it waits on no private append. Every physical answer checks
+//! the exact original policy, removal generation and keyring incarnation. Obsolete private frames
+//! are refused; public history is independent. The actor's turn is never taken.
 
 use super::*;
 use crate::node::history_budget::{BufferCharge, Job, Lane};
@@ -83,11 +84,12 @@ impl Node {
 
 /// Read one revision-3 Session-stream exchange and answer it, or refuse it. Obsolete
 /// global-cursor frames and unknown/denied author queries get the same generic refusal.
-/// A static capability probe depends only on public room membership. A readable ask is its
-/// connection's one loop exchange in the room (`Serving::place`, as a room-history Range is):
-/// registered so a retirement ends it, waiting (`page`) and transmitting alike, and answered
-/// patiently until its asker leaves. Ending it drops whatever it holds then: its page, the
-/// page's charge and the encoded answer.
+/// A static capability probe depends only on public room membership. A peer the published
+/// keyring does not trust with Drive, asking its own author, is classified before any private
+/// gate and answered by [`denial_page`]. A readable ask is its connection's one loop exchange
+/// in the room (`Serving::place`, as a room-history Range is): registered so a retirement ends
+/// it, waiting (`page`) and transmitting alike, and answered patiently until its asker leaves.
+/// Ending it drops whatever it holds then: its page, the page's charge and the encoded answer.
 pub(super) async fn serve(
     net: &Arc<NodeNet>,
     serial: u64,
@@ -123,12 +125,25 @@ pub(super) async fn serve(
             let answer = async {
                 match ask {
                     Incoming::Ask(mut ask) => {
-                        super::private_exchange::preprocess(serving, peer, serial, &mut ask)
-                            .await?;
-                        // The large receipt/Offer input has been consumed. Do not
-                        // retain its admission while the native page admits work.
-                        drop(input_charge);
-                        let (served, store) = scoped_page(serving, peer, ask).await?;
+                        let excluded = serving.private().filter(|private| {
+                            ask.author == private.node && !private.holders.contains(&peer)
+                        });
+                        let (served, store) = match excluded {
+                            Some(private) => {
+                                drop(input_charge);
+                                denial_page(serving, private, peer, serial, ask).await?
+                            }
+                            None => {
+                                super::private_exchange::preprocess(
+                                    serving, peer, serial, &mut ask,
+                                )
+                                .await?;
+                                // The large receipt/Offer input has been consumed. Do not
+                                // retain its admission while the native page admits work.
+                                drop(input_charge);
+                                scoped_page(serving, peer, ask).await?
+                            }
+                        };
                         sessionstream::answer_scoped(
                             &mut send,
                             served.page,
@@ -376,6 +391,130 @@ pub(super) async fn scoped_page(
             }
         }
     }
+}
+
+/// An excluded recipient's own original Denial: the one answer a peer this node's published
+/// keyring does not trust with Drive receives from its own author. A public-membership read
+/// with no private exchange and no pending write, it waits on no private append. The published
+/// holders that classified the peer ([`serve`]) fence it with their exact keyring incarnation;
+/// the Computer policy lease, the secret-work read lease, the budget and the emission fence are
+/// the scoped page's.
+pub(super) async fn denial_page(
+    serving: &Serving,
+    private: Arc<PrivateServing>,
+    peer: Digest32,
+    serial: u64,
+    ask: scoped::Ask,
+) -> crate::error::Result<(ScopedServed, Arc<crate::node::store::Store>)> {
+    // A member without Drive cannot make Session preparation, rotation or lifecycle work
+    // observable through a private-query wait or refusal: a wrong-shaped ask is refused at once.
+    if !matches!(ask.selection, scoped::Selection::Policy)
+        || !ask.held.is_empty()
+        || ask.offer.is_some()
+        || ask.unopenable.is_some()
+    {
+        return Err(Error::StreamRefused("private author unavailable"));
+    }
+    let refused = || Error::StreamRefused("private Session room unavailable");
+    let entry = serving.room(&ask.room).ok_or_else(refused)?;
+    let (Some(cell), Some(shared), Some(store)) = (
+        entry.snapshot.upgrade(),
+        entry.channel.upgrade(),
+        entry.store.upgrade(),
+    ) else {
+        return Err(refused());
+    };
+    if cell
+        .current()
+        .is_none_or(|snapshot| snapshot.epoch() != ask.epoch)
+    {
+        return Err(refused());
+    }
+    let (room, author, author_membership, policy) =
+        (ask.room, ask.author, ask.author_membership, ask.policy);
+    let page = loop {
+        let job = serving.budget.admit_job(private.node, Lane::Live).await;
+        let mut work = match job.reserve_or_pressure(sessionstream::CURRENT_PAGE_ENVELOPE) {
+            Ok(work) => work,
+            Err(Error::HistoryCapacity(pressure)) => {
+                drop(job);
+                pressure.released().await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let page_charge = work
+            .split_off(sessionstream::PAGE_ENVELOPE)
+            .ok_or(Error::Profile(
+                "private scoped page reservation is too small",
+            ))?;
+        let lease = Arc::clone(&private.secret_work)
+            .try_read_owned()
+            .map_err(|_| Error::AtRestLocked)?;
+        // The Computer policy lease is public permission work: its wait stays.
+        let publication = match private.authority.try_acquire_publication()? {
+            Some(publication) => publication,
+            None => {
+                let released = private.authority.publication_released();
+                drop((lease, job, work, page_charge));
+                released.await;
+                continue;
+            }
+        };
+        let (nonce, authority) = (private.incarnation, private.authority.clone());
+        let worker = Arc::clone(&store);
+        let room_lock = Arc::clone(&shared);
+        let step = tokio::task::spawn_blocking(move || {
+            let (_lease, _publication, _work, _job) = (lease, publication, work, job);
+            // The incarnation the published holders were derived from, before and after.
+            let current = || -> crate::error::Result<()> {
+                if !authority.current()
+                    || worker.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
+                        crate::node::trust::TRUST_META_KEY,
+                    )? != nonce
+                {
+                    return Err(Error::StreamRefused(
+                        "private authority changed or request expired",
+                    ));
+                }
+                Ok(())
+            };
+            current()?;
+            // Only the public capture holds the room's lock; the verifier runs off it.
+            let denied = room_lock
+                .blocking_lock()
+                .capture_denied(&worker, room, ask.epoch, &peer, &ask)?;
+            let page = denied.denial(&worker, ask, peer, page_charge)?;
+            current()?;
+            Ok(page)
+        })
+        .await;
+        match step {
+            Ok(Ok(page)) => break page,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(Error::StreamRefused("private disk worker stopped")),
+        }
+    };
+    let served = ScopedServed {
+        page: page.page,
+        authority: sessionstream::Authority {
+            removal: page.removal_generation,
+            trust: private.incarnation,
+            author_policy: Some(page.policy_stamp),
+        },
+        expiring: page.expiring,
+        charge: page.charge,
+    };
+    serving.holdings.scoped_acknowledged_policy(
+        room,
+        peer,
+        serial,
+        author,
+        author_membership,
+        policy,
+    );
+    serving.answered(room, peer);
+    Ok((served, store))
 }
 
 /// A native step's result, or that it cannot run now: the room's publication is held, or the

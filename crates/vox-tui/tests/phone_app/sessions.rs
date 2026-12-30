@@ -50,6 +50,21 @@
 //!     together than the screen, Ended (pinned beside the tab row with Open Sessions) is within
 //!     the window, not scrolled past it. Read once the fifth tab is shown: tabs and menu are laid
 //!     out in one render.
+//! 13. **A pending recovery of older Session history can be cancelled, and a late poll does not
+//!     undo it**: run after claim 3's Approve has reached its hook, at the Session's opening
+//!     (Earlier entries back to it), with the author's daemon stopped (SIGSTOP, continued
+//!     however the leg ends), Recover older Session history from author shows a status saying
+//!     preparing, then pending, with Cancel saved activity recovery shown and enabled once it
+//!     says pending (a preparing status has no saved request yet); Cancel says
+//!     cancelled. The author then goes on and gives the Session a new prompt through its real
+//!     hook; once the app shows that prompt (Latest entries, as a person taps it), the status
+//!     still says cancelled and neither Resume nor Cancel is offered. One user outcome: a Cancel
+//!     that is live while the recovery is pending, and a cancelled status that remains after the
+//!     author returns and a new prompt arrives. Not a claim that every late-poll ordering was
+//!     staged (the stopped author holds the network request, not the local status read), nor that
+//!     the request was bound to the Session's first entry.
+//!     Not measured when the stopped author's request never reaches pending (the
+//!     staging, quoted): CANNOT MEASURE.
 //!
 //! Attribution: the app ending, a refusal or a wrong value on its screen is PRODUCT. Session A's tab
 //! not shown in staging is CANNOT MEASURE, and its message quotes what a person could read then:
@@ -85,7 +100,8 @@
 //! (6) a prompt beginning with "/" is sent without it; (7) Interrupt sends nothing but a prompt;
 //! (8) a refusal is said as taken; (9) Ended lists no Session; (10) Details opened shows nothing;
 //! (11) a request's controls only while the newest page is followed; (12) the menus back among
-//! the scrolling tabs.
+//! the scrolling tabs; (13) Cancel not superseding the old status poll (`historyObservation` kept
+//! by Cancel), or Cancel disabled while polling (not yet run).
 
 use std::io::Write as _;
 use std::path::Path;
@@ -105,6 +121,8 @@ const SESSION: &str = "a17e5e55-0000-4aaa-8bbb-5e55fe55a17e";
 const TYPED_INTO: &str = "b0b0b0b0-0000-4aaa-8bbb-5e55fe55b0b0";
 /// The person's name for the daemon's node (the chat leg's).
 const ALIAS: &str = "studio";
+/// The author's new prompt, after the recovery was cancelled (claim 13's causal barrier).
+const FRESH: &str = "Now write the release notes.";
 /// More Sessions of the daemon's node, opened for claim 12's tabs.
 const MORE: [&str; 4] = [
     "c0de0001-0000-4aaa-8bbb-5e55fe55c0de",
@@ -112,6 +130,57 @@ const MORE: [&str; 4] = [
     "c0de0003-0000-4aaa-8bbb-5e55fe55c0de",
     "c0de0004-0000-4aaa-8bbb-5e55fe55c0de",
 ];
+
+/// A process stopped with SIGSTOP, continued when this drops: however the leg ends, the author's
+/// daemon is never left stopped.
+struct Frozen(u32);
+
+impl Frozen {
+    fn stop(pid: u32) -> Self {
+        let sent = std::process::Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .expect("APPARATUS: could not run kill");
+        assert!(sent.success(), "APPARATUS: kill -STOP {pid} failed: {sent}");
+        Self(pid)
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+
+/// The phase a history status label (`"pending: detail"`) opens with.
+fn phase_of(label: &str) -> &str {
+    label.split(':').next().unwrap_or_default()
+}
+
+/// `text` shown on the Session's newest page, as a person reads it: Latest entries is tapped when
+/// it is offered (an older page is held). Not shown within [`TIMEOUT`] is CANNOT MEASURE.
+fn until_on_newest(app: &mut PhoneApp, text: &str, step: &str) {
+    let until = Instant::now() + TIMEOUT;
+    loop {
+        if app.ask(serde_json::json!({ "do": "labeled", "text": text, "within": 0 }))["ok"] == true
+        {
+            return;
+        }
+        if app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }))["ok"]
+            == true
+        {
+            app.tap("session-latest", &format!("{step} Latest entries"));
+        }
+        assert!(
+            Instant::now() < until,
+            "CANNOT MEASURE ({step}): the app never showed {text:?} within {}s",
+            TIMEOUT.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
 
 /// The leg. `app` shows Rooms, and is left there; `joined` is the chat leg's room; `phone_fp` is
 /// the phone's node; `dir` holds the stand-in's files and the scratch tmux server's socket.
@@ -400,6 +469,7 @@ pub fn a_person_steers_a_session_from_the_phone(
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+
     // Back to the newest page, where the requests are.
     let latest = app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }));
     if latest["ok"] == true {
@@ -416,6 +486,123 @@ pub fn a_person_steers_a_session_from_the_phone(
          it was taken: the app said {approved:?}; the hook gave {given}"
     );
     took("toolu_T", "", false);
+
+    // (13) Recover older Session history from the author, left pending while the author's daemon
+    // is stopped, then cancelled; the author goes on, and a new prompt of its own, shown, is the
+    // barrier after which a late poll would have shown itself. After (3), so the author's new
+    // prompt is not given while its request still waits: back at the Session's opening by
+    // Earlier entries (the pages already held).
+    {
+        const OUTCOME: &str = "session-history-outcome";
+        let reached = pages_back(app, REPLIES + 8);
+        assert!(
+            reached == "session-beginning",
+            "CANNOT MEASURE (13) (staging: back at the Session's opening): Earlier entries came \
+             to {reached}, not session-beginning"
+        );
+        let frozen = Frozen::stop(joined.process.0.lock().unwrap().id());
+        app.tap(
+            "session-history-recover",
+            "(13) Recover older Session history",
+        );
+        // Preparing has no saved request yet, so no Cancel is owed; Cancel is owed once the
+        // status says pending. A status that goes on to anything else, or never reaches pending,
+        // is staging not achieved.
+        let until = Instant::now() + TIMEOUT;
+        let held = loop {
+            let label = app.see(OUTCOME, "(13) the recovery's status");
+            if phase_of(&label) == "pending" {
+                break label;
+            }
+            if phase_of(&label) != "preparing" || Instant::now() >= until {
+                panic!(
+                    "CANNOT MEASURE (13) (staging: the stopped author's request is not left \
+                     pending): the status reads {label:?}; the app's failure line: {}",
+                    app.ask(
+                        serde_json::json!({ "do": "find", "id": "session-history-failure",
+                        "within": 0 })
+                    )["label"]
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        let cancel = app.ask(
+            serde_json::json!({ "do": "find", "id": "session-history-cancel",
+            "within": 0 }),
+        );
+        if cancel["ok"] != true || cancel["enabled"] != true {
+            let now = app.see(OUTCOME, "(13) the recovery's status again");
+            assert!(
+                phase_of(&now) != "pending",
+                "PRODUCT (13): while the recovery is {now:?}, Cancel saved activity recovery is \
+                 {}: {cancel}",
+                if cancel["ok"] == true {
+                    "shown but disabled"
+                } else {
+                    "not shown"
+                }
+            );
+            panic!(
+                "CANNOT MEASURE (13): the recovery's status went from {held:?} to {now:?} before \
+                 Cancel was read; Cancel read {cancel}"
+            );
+        }
+        app.tap(
+            "session-history-cancel",
+            "(13) Cancel saved activity recovery",
+        );
+        let said = until_shown(app, OUTCOME, "cancelled");
+        if !said.starts_with("cancelled:") {
+            assert!(
+                ["preparing", "pending"].contains(&phase_of(&said)),
+                "PRODUCT (13): Cancel on a {held:?} recovery says {said:?}, not cancelled"
+            );
+            panic!(
+                "CANNOT MEASURE (13): the app, running, still said {said:?} {}s after Cancel \
+                 was tapped",
+                TIMEOUT.as_secs()
+            );
+        }
+        eprintln!("(13) Cancel on {held:?}: the app said {said:?}");
+        // The author goes on; its own new prompt, shown on the Session's newest page, is what the
+        // phone's earlier poll had to be heard before.
+        drop(frozen);
+        hook("UserPromptSubmit", serde_json::json!({ "prompt": FRESH }));
+        until_on_newest(app, FRESH, "(13) the author's new prompt");
+        let status = app.ask(serde_json::json!({ "do": "find", "id": OUTCOME, "within": 0 }));
+        let gone = |app: &mut PhoneApp, id: &str| {
+            app.ask(serde_json::json!({ "do": "find", "id": id, "within": 0 }))["ok"] != true
+        };
+        let (no_resume, no_cancel, no_failure) = (
+            gone(app, "session-history-resume"),
+            gone(app, "session-history-cancel"),
+            gone(app, "session-history-failure"),
+        );
+        eprintln!(
+            "(13) with the author's new prompt shown: status {}; Resume offered: {}; Cancel \
+             offered: {}; failure shown: {}",
+            status["label"], !no_resume, !no_cancel, !no_failure
+        );
+        assert!(
+            status["ok"] == true
+                && status["label"]
+                    .as_str()
+                    .is_some_and(|l| l.starts_with("cancelled:"))
+                && no_resume
+                && no_cancel
+                && no_failure,
+            "PRODUCT (13): after Cancel, and the author's new prompt shown, the recovery's status \
+             must still say cancelled with no Resume, Cancel or failure offered: it says {} \
+             (Resume gone: {no_resume}, Cancel gone: {no_cancel}, no failure: {no_failure})",
+            status["label"]
+        );
+        // On the newest page again, where the next request is.
+        let latest =
+            app.ask(serde_json::json!({ "do": "find", "id": "session-latest", "within": 0 }));
+        if latest["ok"] == true {
+            app.tap("session-latest", "(13) Latest entries");
+        }
+    }
 
     // (4) Reject, with the reason typed.
     let waiting = request(

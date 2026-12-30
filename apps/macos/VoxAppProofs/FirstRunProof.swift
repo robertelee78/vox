@@ -3758,10 +3758,20 @@ final class FirstRunProof: XCTestCase {
     ///   media-returner is refused the record offered before its removal (mutant: the admission's
     ///   floor step taken with `restored` false) and served one offered after its readmission
     ///   (mutant: any recipient with a validated removal refused).
+    /// - Step `private-history` (selected only; never part of an unselected run): omp-owner, on
+    ///   its own daemon, authors a Session alice may drive. With that daemon stopped (SIGSTOP),
+    ///   Recover older Session history from author leaves a request alice's app shows as
+    ///   pending (a first `preparing` holds no request and is only waited through), with Cancel
+    ///   enabled beside that pending status; Cancel shows cancelled. The author
+    ///   resumes and sends a real fresh prompt, which alice's app shows in the same selected
+    ///   Session; the cancelled status remained, with no Resume or Cancel control brought back.
+    ///   That is the user outcome only: late-poll orderings are not staged or controlled. No other
+    ///   Sessions journey runs under this step.
     func testSessionsAreDrivenWhereTheyAreShown() throws {
         let env = ProcessInfo.processInfo.environment
         let selectedStep = env["VOX_PROOF_STEP"] ?? ""
-        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" || selectedStep == "requests" else {
+        guard selectedStep.isEmpty || selectedStep == "room-ask" || selectedStep == "omp-image" || selectedStep == "requests"
+                || selectedStep == "private-history" else {
             throw Apparatus("unsupported Sessions journey step: \(selectedStep)")
         }
         if !selectedStep.isEmpty { print("SELECTED PROOF STEP: \(selectedStep)") }
@@ -3882,7 +3892,7 @@ final class FirstRunProof: XCTestCase {
             }
             return (read.out.contains(marker), "\(to.node)'s read exited \(read.status): \(read.out.debugDescription)")
         }
-        if selectedStep.isEmpty || selectedStep == "omp-image" {
+        if selectedStep.isEmpty || selectedStep == "omp-image" || selectedStep == "private-history" {
             let ownerRoot = root.appendingPathComponent("omp-owner")
             let ownerHome = ownerRoot.appendingPathComponent("home").path
             let ownerKeychain = ownerRoot.appendingPathComponent("identity.keychain-db").path
@@ -3916,6 +3926,11 @@ final class FirstRunProof: XCTestCase {
             guard grants.split(separator: "\n").contains(where: { $0.hasPrefix(aliceFp + "  ") && $0.hasSuffix("  read + drive") }) else {
                 throw Apparatus("the OMP image owner must grant alice Read + Drive: \(grants)")
             }
+        }
+        // The removal-floor member belongs to the image journey alone: private-history stages none.
+        if selectedStep.isEmpty || selectedStep == "omp-image" {
+            guard let owner = ompOwner else { throw Apparatus("the OMP image owner was not staged") }
+            let ownerFp = owner.fp, ownerPass = owner.pass, ownerEnv = owner.env
             let returnerRoot = root.appendingPathComponent("media-returner")
             let returnerHome = returnerRoot.appendingPathComponent("home").path
             let returnerKeychain = returnerRoot.appendingPathComponent("identity.keychain-db").path
@@ -4849,6 +4864,171 @@ final class FirstRunProof: XCTestCase {
                 print("[proof] selected omp-image step complete; other Sessions flows NOT RUN")
                 return
             }
+        }
+
+        if selectedStep == "private-history" {
+            print("[proof] SELECTED SCOPE private-history: a pending author-history request is Cancelled in the app and a resumed author's saved request does not replace it; other Sessions journeys, public history and exact-Before binding NOT RUN")
+            guard let owner = ompOwner else { throw Apparatus("the history author's own daemon was not staged") }
+            let author = owner.daemon
+            let authorEnv = owner.env.merging(["CLAUDE_CODE_ENTRYPOINT": "cli", "PATH": "/usr/bin:/bin"]) { $1 }
+            let historySession = "53cccccc-4c0e-4f00-9a1b-0c0ffee54003"
+            let baseline = "HISTORY-BASELINE", fresh = "HISTORY-FRESH-AFTER-RESUME"
+            /// One real `vox agent hook` of omp-owner's own node, as its agent runs it.
+            func authorHook(_ json: String) throws -> String {
+                let r = stager.run(["/bin/sh", "-c", "cd \"$1\" && exec \"$2\" agent hook --node omp-owner --room \"$3\"",
+                                    "hook", work, vox, room], env: authorEnv, input: json)
+                guard r.status == 0 else { throw Apparatus("omp-owner's `vox agent hook` exited \(r.status): \(r.out)") }
+                return r.out
+            }
+            /// A prompt the author's real hook sends, verified first on the author's own node so
+            /// that replication to alice cannot be mistaken for staging; a hook that says to try
+            /// again next turn is tried again, exactly as the agent's next turn would.
+            func authorPrompt(_ words: String) throws {
+                let until = Date().addingTimeInterval(30)
+                var answers: [String] = []
+                var held = (status: Int32(-1), out: "")
+                repeat {
+                    let answer = try authorHook(event(historySession, "UserPromptSubmit", ["prompt": words]))
+                    answers.append(answer)
+                    let observeUntil = min(until, Date().addingTimeInterval(1))
+                    repeat {
+                        held = run(vox, ["room", "session", "--node", "omp-owner", "--json", room, historySession],
+                                   env: owner.env)
+                        if held.status == 0 && held.out.contains(words) { return }
+                        Thread.sleep(forTimeInterval: 0.1)
+                    } while Date() < observeUntil
+                    guard answers.last?.contains("try again next turn") == true
+                            || answers.last?.contains("is preparing node") == true else { break }
+                } while Date() < until
+                throw Apparatus("staging not achieved: omp-owner's hook did not hold prompt \(words) in Session \(historySession); hook said \(answers.debugDescription); `vox room session --json` exited \(held.status) saying \(held.out.debugDescription)")
+            }
+            func aliceHolds(_ words: String) -> Premise {
+                Premise("alice holds omp-owner's history Session with \(words)") {
+                    let now = self.run(vox, ["room", "session", "--node", "alice", "--json", room, historySession], env: voxEnv)
+                    return (now.status == 0 && now.out.contains(words),
+                            "`vox room session --json` exited \(now.status) saying \(now.out.debugDescription)")
+                }
+            }
+            try authorPrompt(baseline)
+            let baselineUntil = Date().addingTimeInterval(60)
+            while Date() < baselineUntil && !aliceHolds(baseline).read().holds { Thread.sleep(forTimeInterval: 0.5) }
+            guard aliceHolds(baseline).read().holds else {
+                throw Apparatus("staging not achieved: alice did not receive omp-owner's Session within 60 s: \(aliceHolds(baseline).read().said)")
+            }
+            let recoverKey = Key.id("session-history-recover"), outcomeKey = Key.id("session-history-outcome")
+            let resumeKey = Key.id("session-history-resume"), cancelKey = Key.id("session-history-cancel")
+            func outcomeWords() -> String? {
+                guard let element = locate(ui, outcomeKey), let snapshot = try? element.snapshot() else { return nil }
+                let said = snapshotShown(snapshot)
+                return said.isEmpty ? nil : said
+            }
+            func phase(_ said: String?) -> String {
+                said?.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+            }
+            guard tap(ui, Key.id("room-work"), "work, where omp-owner's Session is", premise: inRoom(vox, voxEnv, "work")),
+                  tap(ui, Key.id("session-\(historySession.prefix(8))"), "omp-owner's Session in work", premise: aliceHolds(baseline)),
+                  present(ui, recoverKey, timeout: 60,
+                          "once its local earlier pages are exhausted, a Session alice may drive must offer to recover older history from its author",
+                          premise: aliceHolds(baseline)) else { return }
+            // The author's daemon is stopped, not killed: a request to it stays unanswered, and
+            // whatever the failure below, it is continued.
+            try author.pause()
+            defer { try? author.resume() }
+            guard tap(ui, recoverKey, "Recover older Session history from author") else { return }
+            // The first status may be `preparing`, which by design holds no request and so offers
+            // no Cancel yet: only the exact `pending` phase is qualified, and Cancel is judged
+            // against that same pending status, never waited for until it appears.
+            let pollingBound = Date().addingTimeInterval(90)
+            var lastSaid = "nothing"
+            var pendingSaid = ""
+            while Date() < pollingBound {
+                let said = outcomeWords()
+                if let said { lastSaid = said }
+                if phase(said) == "pending" {
+                    let cancel = locate(ui, cancelKey)
+                    let snapshot = cancel.flatMap { try? $0.snapshot() }
+                    let after = outcomeWords()
+                    guard after == said else {
+                        keepTree(ui, "the pending status changed before Cancel was judged")
+                        throw CannotMeasure("the status \(said.debugDescription) changed to \(String(describing: after).debugDescription) before Cancel could be judged against it; staging not achieved")
+                    }
+                    if cancel != nil && snapshot == nil {
+                        throw Apparatus("Cancel was found beside the pending status but its snapshot could not be read")
+                    }
+                    guard let snapshot else {
+                        keepTree(ui, "no Cancel beside a pending request")
+                        XCTFail("PRODUCT: a pending saved request must offer Cancel saved activity recovery; the app shows \(said.debugDescription) and no Cancel control")
+                        return
+                    }
+                    guard snapshot.isEnabled else {
+                        keepTree(ui, "Cancel was disabled beside a pending request")
+                        XCTFail("PRODUCT: Cancel saved activity recovery must be enabled while the author's page is pending; it is disabled beside \(said.debugDescription)")
+                        return
+                    }
+                    pendingSaid = said ?? ""
+                    break
+                }
+                if !["", "preparing"].contains(phase(said)) {
+                    keepTree(ui, "the stopped author's request did not stay pending")
+                    throw CannotMeasure("with omp-owner's daemon stopped, the request left preparing for \(said.debugDescription) and never showed pending; staging not achieved")
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            guard !pendingSaid.isEmpty else {
+                keepTree(ui, "the recovery request never showed pending")
+                throw CannotMeasure("with omp-owner's daemon stopped, the app never showed a pending request; the last status shown was \(lastSaid.debugDescription); elapsed time alone is no product verdict")
+            }
+            print("[proof] private-history: with the author stopped the app shows \(pendingSaid.debugDescription) and Cancel is enabled")
+            guard tap(ui, cancelKey, "Cancel saved activity recovery while the author's page is pending") else { return }
+            let cancelBound = Date().addingTimeInterval(60)
+            var afterCancel = ""
+            repeat {
+                afterCancel = outcomeWords() ?? ""
+                if ["cancelled", "preparing", "pending", ""].contains(phase(afterCancel)) == false { break }
+                if phase(afterCancel) == "cancelled" { break }
+                Thread.sleep(forTimeInterval: 0.25)
+            } while Date() < cancelBound
+            guard phase(afterCancel) == "cancelled" else {
+                keepTree(ui, "Cancel did not show cancelled")
+                if ["preparing", "pending", ""].contains(phase(afterCancel)) {
+                    throw CannotMeasure("Cancel was clicked and the status stayed \(afterCancel.debugDescription) for 60 s; elapsed time alone is no product verdict")
+                }
+                XCTFail("PRODUCT: Cancel must show the request cancelled; the app shows \(afterCancel.debugDescription)")
+                return
+            }
+            XCTAssertNil(locate(ui, resumeKey), "PRODUCT: a cancelled request must offer no Resume control; the app shows \(afterCancel.debugDescription)")
+            XCTAssertNil(locate(ui, cancelKey), "PRODUCT: a cancelled request must offer no Cancel control; the app shows \(afterCancel.debugDescription)")
+            print("[proof] private-history: the app shows \(afterCancel.debugDescription)")
+            // The author continues, answering what it was asked while stopped; then its own real
+            // fresh prompt is the barrier: it reaches alice after the author's earlier traffic.
+            try author.resume()
+            try authorPrompt(fresh)
+            let freshUntil = Date().addingTimeInterval(60)
+            while !aliceHolds(fresh).read().holds && Date() < freshUntil { Thread.sleep(forTimeInterval: 0.5) }
+            guard aliceHolds(fresh).read().holds else {
+                throw Apparatus("staging not achieved: alice did not receive omp-owner's fresh prompt within 60 s: \(aliceHolds(fresh).read().said)")
+            }
+            let freshKey = Key.showing(fresh)
+            let shownUntil = Date().addingTimeInterval(60)
+            var reloaded = false
+            while locate(ui, freshKey) == nil && Date() < shownUntil {
+                // A held window does not move for later output: the app offers a reload, as a person sees it.
+                if !reloaded, locate(ui, Key.id("session-reload-newest")) != nil {
+                    reloaded = tap(ui, Key.id("session-reload-newest"), "Reload newest activity in omp-owner's Session")
+                    continue
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            guard present(ui, freshKey, timeout: 5,
+                          "the author's fresh prompt must show in the same selected Session",
+                          premise: aliceHolds(fresh)) else { return }
+            guard let finalSaid = words(ui, outcomeKey, timeout: 15,
+                                        "the cancelled status must stay once the author resumed and fresh activity arrived",
+                                        until: { $0.hasPrefix("cancelled:") }) else { return }
+            XCTAssertNil(locate(ui, resumeKey), "PRODUCT: the author's saved request must not bring back Resume; the app shows \(finalSaid.debugDescription)")
+            XCTAssertNil(locate(ui, cancelKey), "PRODUCT: the author's saved request must not bring back Cancel; the app shows \(finalSaid.debugDescription)")
+            print("[proof] selected private-history step complete: user Cancel journey: stopped author left \(pendingSaid.debugDescription) with Cancel enabled; Cancel showed cancelled; after the author resumed and a fresh prompt showed, the app still shows \(finalSaid.debugDescription) with no Resume or Cancel. Not proven: every late-poll ordering (the race is not controlled); other Sessions flows NOT RUN")
+            return
         }
 
         if selectedStep.isEmpty || selectedStep == "requests" {

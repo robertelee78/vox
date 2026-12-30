@@ -6056,7 +6056,14 @@ fn the_embedded_node_lists_the_sessions_it_may_drive_and_pages_a_transcript() {
 /// scratch `vox daemon` and every verdict are here, beside the other phone proofs, so each red
 /// is attributed by one set of rules.
 fn phone_app(out: &Path) -> PathBuf {
-    build_xcframework(out, "simulator", None);
+    // The phone's embedded node carries what the daemon it talks to carries: this test binary was
+    // built with `vox-tui/authority-candidate` (and so was the `vox` the journeys run) or not,
+    // and the xcframework is built the same way, in its own target directory. Never the default.
+    build_xcframework(
+        out,
+        "simulator",
+        cfg!(feature = "authority-candidate").then_some("authority-candidate"),
+    );
     let derived = out.join("xcode");
     let built = watchdog::temp_home::real_toolchain(
         Command::new("xcodebuild")
