@@ -65,13 +65,14 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
     let mut telling = Telling::default();
     let mut asking = Asking::default();
     let mut ticks = c.serving.private_ticks();
-    let mut published = c.cell.next_publication();
     let mut peer_have = c.holdings.open(c.room, c.peer, &c.conn);
     let mut frontier = c.frontier.private_news_watch();
+    // Read pins and status refreshes also publish RoomSnapshot. Watching those here
+    // makes a completed directory scan wake itself through the actor's next view.
+    // Private work has its own tick, capability, receipt and frontier edges.
     loop {
         let capability = *support.borrow_and_update();
         let tick = *ticks.borrow_and_update();
-        published.borrow_and_update();
         peer_have.borrow_and_update();
         frontier.borrow_and_update();
         let member = c
@@ -110,7 +111,6 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
             () = c.fence.retired() => return,
             changed = support.changed() => if changed.is_err() { return; },
             changed = ticks.changed() => if changed.is_err() { return; },
-            changed = published.changed() => if changed.is_err() { return; },
             changed = peer_have.changed() => if changed.is_err() { return; },
             changed = frontier.changed() => if changed.is_err() { return; },
         }

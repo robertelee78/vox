@@ -841,7 +841,14 @@ fn fetch_as(
 #[ignore = "an anchor and four daemons with production Argon2id; CI runs it in release"]
 fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key() {
     watchdog::arm();
-    let tmp = tempfile::tempdir().expect("APPARATUS: a tempdir");
+    let mut tmp = tempfile::tempdir().expect("APPARATUS: a tempdir");
+    if std::env::var_os("VOX_PROOF_KEEP_DIRS").is_some() {
+        tmp.disable_cleanup(true);
+        eprintln!(
+            "[proof] retained permission journey: {}",
+            tmp.path().display()
+        );
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1053,7 +1060,10 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     assert!(
         bob_got,
         "PRODUCT: bob, whom alice trusts with drive, must pull the file her session sent out of its \
-         Session, byte for byte"
+         Session, byte for byte; Alice's own Session: {:?}; Alice status: {:?}; Bob status: {:?}",
+        alice.vox(&["room", "session", &room, SESSION, "--json"], None),
+        alice.vox(&["status", "--json"], None),
+        bob.vox(&["status", "--json"], None)
     );
     assert!(
         !tag.is_empty(),
@@ -1076,6 +1086,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     let into = tmp.path().join("for-session.bin");
     let into_bytes: Vec<u8> = (0..90_000u32).map(|i| (i * 17 % 241) as u8).collect();
     std::fs::write(&into, &into_bytes).expect("APPARATUS: write the file to drive in");
+    let file_started = Instant::now();
     let (bob_ok, bob_said, bob_err) = bob.vox(
         &[
             "room",
@@ -1103,6 +1114,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
                         .is_some_and(|l| l.starts_with("file to ") && l.contains("for-session.bin"))
             })
     });
+    let file_observed_after = file_started.elapsed();
     let carol_file = tmp.path().join("from-carol.bin");
     std::fs::write(&carol_file, b"carol has read only").expect("APPARATUS: write carol's file");
     let (carol_ok, carol_said, carol_err) = carol.vox(
@@ -1121,7 +1133,7 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     let carol_landed_at_alice = landed(&alice, &id, "from-carol.bin").is_some();
     eprintln!(
         "[proof] claim 4: bob's --file: {bob_ok} {bob_said}{bob_err}; it landed at alice: \
-         {alice_got}; bob's Session shows it come in: {came_in}; carol's --file: {carol_ok} \
+         {alice_got}; bob's Session shows it come in: {came_in} (observed after {file_observed_after:?}); carol's --file: {carol_ok} \
          {carol_said}{carol_err}; hers landed at alice: {carol_landed_at_alice}"
     );
     assert!(
@@ -1134,7 +1146,11 @@ fn a_session_is_read_only_by_members_with_drive_and_a_downgrade_changes_its_key(
     );
     assert!(
         came_in,
-        "PRODUCT: alice's Session must show the file come in, as bob reads it"
+        "PRODUCT: alice's Session must show the file come in, as bob reads it; observed after \
+         {file_observed_after:?}; Alice's own Session: {:?}; Alice status: {:?}; Bob status: {:?}",
+        alice.vox(&["room", "session", &room, SESSION, "--json"], None),
+        alice.vox(&["status", "--json"], None),
+        bob.vox(&["status", "--json"], None)
     );
     // A petabyte, named by bob's node as an attacker would: never accepted.
     let alice_fp_for_drive: [u8; 32] = vox_core::node::link::b32_decode(&alice.fp, "alice")
@@ -2672,6 +2688,7 @@ fn readmitted_member_keeps_read_private_history_but_cannot_backfill_unseen_histo
 
 /// Restart `m`'s daemon on its own data root, as a person starts it again after it was away.
 fn restart(m: &mut Member, anchor: &str, log: &Path) {
+    drop(m._daemon.take());
     let child = vox_cmd(&m.data)
         .args(["daemon", "--listen", "127.0.0.1:0", "--anchor", anchor])
         .arg("--passphrase-file")

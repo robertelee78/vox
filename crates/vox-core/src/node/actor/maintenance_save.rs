@@ -508,7 +508,6 @@ pub(super) struct Pending {
     governance_owed: bool,
     result: Arc<std::sync::Mutex<post_save::Completion<Returned>>>,
     task: tokio::task::JoinHandle<()>,
-    room_lock_wake: Option<post_save::PendingRoomLockWake>,
     continuation: Continuation,
     reply: Option<oneshot::Sender<Outcome>>,
     leave_reply: Option<Arc<std::sync::Mutex<Option<oneshot::Sender<Outcome>>>>>,
@@ -563,7 +562,6 @@ impl Pending {
 
     /// Retirement cannot abort a native commit or turn its real result into an unsent claim.
     pub(super) async fn retire(mut self) {
-        self.room_lock_wake = None;
         let _ = (&mut self.task).await;
         self.restore_leave_reply();
         let returned = self
@@ -1132,7 +1130,6 @@ impl Node {
                 governance_owed: false,
                 result,
                 task,
-                room_lock_wake: None,
                 continuation,
                 reply,
                 leave_reply,
@@ -1155,24 +1152,9 @@ impl Node {
             return;
         };
         let instance = Arc::clone(&pending.instance);
-        let Ok(mut channel) = instance.try_lock() else {
-            pending
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .value = Some((lifetime, returned));
-            if let Some(post_save::Pending::Maintenance(pending)) =
-                self.pending_posts.get_mut(&room)
-            {
-                post_save::PendingRoomLockWake::arm(
-                    &mut pending.room_lock_wake,
-                    &pending.result,
-                    &instance,
-                    &self.post_save_wake,
-                );
-            }
-            return;
-        };
+        // Keep this FIFO turn through installation rather than dropping a queued acquisition
+        // and racing readers with another try_lock.
+        let mut channel = instance.lock().await;
         let current = pending.epoch == self.delivery_epoch
             && if pending.preparing {
                 self.preparing_rooms

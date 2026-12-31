@@ -9030,6 +9030,9 @@ impl Node {
                     if self.session_ingress_scan != 0 { ingress_wake.notify_one(); }
                 }
                 _ = ticker.tick() => {
+                    // Private retries retain their clock even while a Store owner is pending.
+                    // Native admission waits for that owner's exact release before doing work.
+                    self.serving.private_tick();
                     // What moves by the clock alone (an idle end, governance validity,
                     // retention) moves with no holder: the next publication reads every room.
                     self.status_reads.clear();
@@ -9041,7 +9044,6 @@ impl Node {
                     // Before the Store wait below: another room's save must not hold back a
                     // free room's retry. Only work a reader's brief lock held back is retried
                     // here, each for itself (ADR-056 D-6.1, D-6.6).
-                    self.governance_work.retry_locked();
                     self.retry_locked_admin_removals().await;
                     if self.store_save_pending() {
                         // Only Store-dependent maintenance waits. Connection liveness,
@@ -9154,7 +9156,6 @@ impl Node {
                     // Drive keys too (ADR-029 SC-2a, SC-2b): changed if a holder lost drive,
                     // and released to whoever is owed one.
                     let sessions_changed = self.tend_drive_keys().await;
-                    self.serving.private_tick();
                     let peers: Vec<_> = self.net.as_ref().map(|n| n.manager().peers()).unwrap_or_default();
                     for peer in peers { self.pull_presentation(peer); }
                     // Paths change on the tick with no event to say so — a retired connection
@@ -10347,8 +10348,8 @@ impl Node {
             return;
         };
         if waiting.kind != RoomPublicationKind::Open {
-            match self.publish_room_settings(room, &waiting) {
-                Ok(true) => {
+            match self.publish_room_settings(room, &waiting).await {
+                Ok(()) => {
                     self.rename_name_reservations.remove(&room);
                     if let Some(reply) = waiting.reply {
                         let _ = reply.send(waiting.outcome);
@@ -10360,10 +10361,6 @@ impl Node {
                         self.publish_channel_to_anchors(&room, PublishCause::Governance, None)
                             .await;
                     }
-                }
-                Ok(false) => {
-                    // A held lock is revisited by the existing tick/room work; do not spin.
-                    self.publish_waiters.insert(room, waiting);
                 }
                 Err(error) if ChannelState::governance_refreshing(&error) => {
                     self.publication_again = true;
@@ -10385,7 +10382,7 @@ impl Node {
         let Some(waiting) = self.validate_room_publication(room, waiting).await else {
             return;
         };
-        let checked = (|| -> crate::error::Result<Option<(ChannelSummary, ChannelDetail)>> {
+        let checked = async {
             let profile = self
                 .profile
                 .as_ref()
@@ -10398,9 +10395,7 @@ impl Node {
                 .filter(|(current, original)| Arc::ptr_eq(current, original))
                 .map(|(current, _)| current)
                 .ok_or(Error::Profile("room publication instance changed"))?;
-            let Ok(mut channel) = shared.try_lock() else {
-                return Ok(None);
-            };
+            let mut channel = shared.lock().await;
             channel.require_governance_ready(profile.store(), self.now_ms())?;
             channel.publish_history_read_trusted(profile.store_handle(), &self.trust.trusted())?;
             let view = self.view_tx.borrow();
@@ -10417,20 +10412,17 @@ impl Node {
             ) {
                 Ok(detail) => {
                     let rows = detail.display_stamp.rows();
-                    Ok(Some((summary_of(&channel, rows), detail)))
+                    Ok((summary_of(&channel, rows), detail))
                 }
                 Err(error) => {
                     detail_failed(&mut channel, &error);
                     Err(error)
                 }
             }
-        })();
+        }
+        .await;
         let (summary, detail) = match checked {
-            Ok(Some(detail)) => detail,
-            Ok(None) => {
-                self.publish_waiters.insert(room, waiting);
-                return;
-            }
+            Ok(detail) => detail,
             Err(error)
                 if ChannelState::governance_refreshing(&error)
                     || ChannelState::legacy_classification_refreshing(&error)
@@ -10458,7 +10450,7 @@ impl Node {
         };
         self.fresh_details.insert(room, (summary, detail));
         self.publish().await;
-        let published = (|| -> crate::error::Result<Option<bool>> {
+        let published = async {
             let profile = self
                 .profile
                 .as_ref()
@@ -10471,14 +10463,12 @@ impl Node {
                 .filter(|(current, original)| Arc::ptr_eq(current, original))
                 .map(|(current, _)| current)
                 .ok_or(Error::Profile("room publication instance changed"))?;
-            let Ok(channel) = shared.try_lock() else {
-                return Ok(None);
-            };
+            let channel = shared.lock().await;
             channel.require_governance_ready(profile.store(), self.now_ms())?;
             // Left copies are deliberately absent from open_channels. Their
             // checked publication must finish without waiting for a visible row.
             if is_leaving(&channel) {
-                return Ok(Some(true));
+                return Ok(true);
             }
             let view = self.view_tx.borrow();
             let Some(detail) = view
@@ -10486,23 +10476,20 @@ impl Node {
                 .iter()
                 .find(|detail| detail.channel_id == room)
             else {
-                return Ok(Some(false));
+                return Ok(false);
             };
             // A later chat row need not hold an open reply hostage. The published
             // room must have this incarnation and current policy/drive authority.
-            Ok(Some(
+            Ok(
                 detail.history_instance == channel.history_instance(profile.store())?
                     && detail.governance_revision == channel.governance_revision(self.now_ms())?
                     && detail.drive_from == channel.drive_from_known(profile.store())?.0,
-            ))
-        })();
+            )
+        }
+        .await;
         match published {
-            Ok(Some(true)) => {}
-            Ok(None) => {
-                self.publish_waiters.insert(room, waiting);
-                return;
-            }
-            Ok(Some(false)) => {
+            Ok(true) => {}
+            Ok(false) => {
                 self.publication_again = true;
                 self.publish_waiters.insert(room, waiting);
                 return;
@@ -10557,11 +10544,11 @@ impl Node {
     /// previous history/Session/authority tokens remain previous: completing a rename
     /// does not pretend that an unrelated Session projection or consent page advanced.
     /// Both fallback snapshots are patched before the original caller is answered.
-    fn publish_room_settings(
+    async fn publish_room_settings(
         &mut self,
         room: Digest32,
         waiting: &RoomPublication,
-    ) -> crate::error::Result<bool> {
+    ) -> crate::error::Result<()> {
         let profile = self
             .profile
             .as_ref()
@@ -10574,9 +10561,7 @@ impl Node {
             .filter(|(current, original)| Arc::ptr_eq(current, original))
             .map(|(current, _)| Arc::clone(current))
             .ok_or(Error::Profile("room publication instance changed"))?;
-        let Ok(mut channel) = shared.try_lock() else {
-            return Ok(false);
-        };
+        let mut channel = shared.lock().await;
         channel.require_governance_display(profile.store(), self.now_ms())?;
         if waiting.kind == RoomPublicationKind::MemberGovernance {
             let Outcome::Appended(hash) = waiting.outcome else {
@@ -10646,7 +10631,7 @@ impl Node {
             inventory.stale = false;
         }
         self.view_tx.send_replace(view);
-        Ok(true)
+        Ok(())
     }
 
     fn fail_room_publication(
