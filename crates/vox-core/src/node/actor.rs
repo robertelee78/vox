@@ -6941,6 +6941,14 @@ struct MemberReachOwner {
     asked: bool,
 }
 
+/// Whether a direct-delivery marker was retired, remains owned, or needs current governance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyDeliveryCompletion {
+    Cleared,
+    Kept,
+    Refreshing,
+}
+
 #[derive(Clone, Copy)]
 struct OfflineFallback {
     attempt: u64,
@@ -13004,7 +13012,7 @@ impl Node {
                     // may never open. Its posted mark is cleared so one new package is posted;
                     // nothing else changes, the debt stays. Once per release while this node
                     // runs.
-                    offered.filter(|posted_as| {
+                    let repost = offered.filter(|posted_as| {
                         answered
                             && why
                                 == KeyRefusal::describe(KeyRefusal::NotAccepted.code().into_inner())
@@ -13016,7 +13024,9 @@ impl Node {
                                 chain_id,
                                 &posted_as.2,
                             )
-                    })
+                    });
+                    self.finish_key_delivery_if_complete_locked(channel_id, peer, &channel);
+                    repost
                 };
                 if let Some(posted_as) = repost {
                     self.packages_posted.remove(&posted_as);
@@ -13382,6 +13392,7 @@ impl Node {
                     if history {
                         self.history_landed(channel_id, peer, false);
                     }
+                    self.finish_key_delivery_if_complete(channel_id, peer).await;
                     return;
                 }
                 let Some(removal_generation) = removal_generation else {
@@ -13428,6 +13439,9 @@ impl Node {
                     revision,
                 )
                 .await;
+                if epoch == self.delivery_epoch {
+                    self.finish_key_delivery_if_complete(channel_id, peer).await;
+                }
             }
             NetEvent::OwnRecoveryRoomReady {
                 token,
@@ -16202,6 +16216,66 @@ impl Node {
     /// Why this node's key for `member` in `room` waits, if it does (ADR-030 D-5).
     fn said_of(&self, room: &Digest32, member: &Digest32) -> Option<String> {
         self.key_waiting.get(&(*room, *member)).cloned()
+    }
+
+    /// Retire a delivery marker only when the live ledger and both in-flight maps are clear.
+    /// A failed or unavailable ledger read is not evidence of completion.
+    fn finish_key_delivery_if_complete_locked(
+        &mut self,
+        room: Digest32,
+        peer: Digest32,
+        channel: &ChannelState,
+    ) -> KeyDeliveryCompletion {
+        let pair = (room, peer);
+        if !self.key_delivery_settling.contains(&pair)
+            || self.keys_in_flight.contains_key(&pair)
+            || self.history_in_flight.contains_key(&pair)
+            || self.key_delivery_consent_pending(room, peer)
+        {
+            return KeyDeliveryCompletion::Kept;
+        }
+        let Some(profile) = self.profile.as_ref() else {
+            return KeyDeliveryCompletion::Kept;
+        };
+        let store = profile.store();
+        match channel.has_consented(store, &peer) {
+            Ok(true) => {}
+            Err(error) if ChannelState::governance_refreshing(&error) => {
+                return KeyDeliveryCompletion::Refreshing;
+            }
+            _ => return KeyDeliveryCompletion::Kept,
+        }
+        match channel.key_delivery_pending(store, &peer) {
+            Ok(false) => {
+                self.key_delivery_settling.remove(&pair);
+                KeyDeliveryCompletion::Cleared
+            }
+            Err(error) if ChannelState::governance_refreshing(&error) => {
+                KeyDeliveryCompletion::Refreshing
+            }
+            _ => KeyDeliveryCompletion::Kept,
+        }
+    }
+
+    /// Read the authoritative room under its existing FIFO lock only for a completion candidate.
+    async fn finish_key_delivery_if_complete(
+        &mut self,
+        room: Digest32,
+        peer: Digest32,
+    ) -> KeyDeliveryCompletion {
+        let pair = (room, peer);
+        if !self.key_delivery_settling.contains(&pair)
+            || self.keys_in_flight.contains_key(&pair)
+            || self.history_in_flight.contains_key(&pair)
+            || self.key_delivery_consent_pending(room, peer)
+        {
+            return KeyDeliveryCompletion::Kept;
+        }
+        let Some(instance) = self.channels.get(&room).cloned() else {
+            return KeyDeliveryCompletion::Kept;
+        };
+        let channel = instance.lock().await;
+        self.finish_key_delivery_if_complete_locked(room, peer, &channel)
     }
 
     /// A key watched by [`watch_delivery`] was answered, taken or not: one fewer in flight.

@@ -699,6 +699,15 @@ impl Node {
             if target.history {
                 self.history_in_flight.remove(&pair);
             }
+            if target.pass.attachment == self.delivery_epoch
+                && self
+                    .channels
+                    .get(&room)
+                    .is_some_and(|current| Arc::ptr_eq(current, &target.pass.instance))
+            {
+                self.finish_key_delivery_if_complete(room, target.peer)
+                    .await;
+            }
         } else if target.all_sent {
             target.pass.delivered += 1;
         }
