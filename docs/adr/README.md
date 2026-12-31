@@ -73,7 +73,10 @@ is accepted for implementation in v0.5.4. It depends on ADR-007, ADR-018, ADR-02
 ADR-029, ADR-031, ADR-036 and ADR-053 through ADR-057.
 Current chat, active Sessions and pending approvals must not wait for an archive replay.
 Its Session-privacy amendment replaces public Session metadata and requires private activity
-to stay out of a non-Drive member's feed and private-stream observations.
+to stay out of a non-Drive member's feed and private-stream observations. Its 2026-12-31 focused
+v0.5.4 acceptance scope retains full chat scale, 12k rights and Session cases with source-bound
+historical-work analysis, representative partial-reader and cellular cases, and complete privacy,
+recovery and physical-phone checks.
 
 [ADR-058: A Mac Needs No Graphical Login for CLI Lifecycle Operations](ADR-058-headless-macos-lifecycle-and-hotfix-publication.md)
 is accepted for v0.4.44 after independent cross-family review. It depends on ADR-014, ADR-018,
