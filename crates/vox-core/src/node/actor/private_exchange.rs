@@ -338,15 +338,25 @@ pub(crate) async fn preprocess(
                     "private key offer requires its author",
                 ));
             }
-            native.shared.blocking_lock().scoped_relay_held(
-                &native.store,
-                peer,
-                author,
-                author_membership,
-                &held,
-                native.private.incarnation,
-                native.removal,
-            )?;
+            if !held.is_empty() {
+                // Never wait for the writer with the room held, or wait for the
+                // room with the writer held. A busy room retries before any write.
+                let batch = native.store.batch()?;
+                let channel = native
+                    .shared
+                    .try_lock()
+                    .map_err(|_| Error::Profile("private room is busy; retry this operation"))?;
+                channel.scoped_relay_held(
+                    &native.store,
+                    batch,
+                    peer,
+                    author,
+                    author_membership,
+                    &held,
+                    native.private.incarnation,
+                    native.removal,
+                )?;
+            }
             return Ok((policy, None));
         }
         // A member without Drive cannot make Session preparation, rotation or
@@ -555,16 +565,36 @@ pub(crate) async fn outgoing(
                 author_policy: Some(row.stamp),
             };
             let deliveries = if row.have.is_some() {
-                let deliveries = native.shared.blocking_lock().scoped_delivery_originals(
+                let after = delivery_after
+                    .filter(|(author, _)| *author == row.author)
+                    .map(|(_, at)| at);
+                let mut deliveries = native.shared.blocking_lock().scoped_delivery_originals(
                     &native.store,
+                    None,
                     row.author,
                     peer,
-                    delivery_after
-                        .filter(|(author, _)| *author == row.author)
-                        .map(|(_, at)| at),
+                    after,
                     native.private.incarnation,
                     native.removal,
                 )?;
+                if deliveries.cleanup {
+                    // A normal directory read must not compete with Session writes.
+                    // Only actual retirement acquires the writer; reselect under the
+                    // room lock after acquiring it, never reuse a stale permission view.
+                    let batch = native.store.batch()?;
+                    let channel = native.shared.try_lock().map_err(|_| {
+                        Error::Profile("private room is busy; retry this operation")
+                    })?;
+                    deliveries = channel.scoped_delivery_originals(
+                        &native.store,
+                        Some(batch),
+                        row.author,
+                        peer,
+                        after,
+                        native.private.incarnation,
+                        native.removal,
+                    )?;
+                }
                 delivery_next = deliveries.next.map(|at| (row.author, at));
                 deliveries.controls
             } else {

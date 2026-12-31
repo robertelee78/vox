@@ -18,9 +18,6 @@ pub(super) struct Maintenance {
     /// makes every room due. A turn the sweep could not give a busy room is taken at that
     /// save's end (`continue_deferred_governance`), and the room stays due until it is taken.
     pub(super) due: BTreeSet<Digest32>,
-    /// Due rooms whose lock a reader held when the sweep came to them: the tick gives each its
-    /// turn again, and nothing else (ADR-056 D-6.1, the last row).
-    locked: BTreeSet<Digest32>,
     pub(super) consent_after: BTreeMap<Digest32, Digest32>,
     pub(super) trust_waiting: BTreeMap<Digest32, Option<governance_save::TrustRetry>>,
     pub(super) deadlines: BTreeMap<Digest32, u64>,
@@ -127,14 +124,6 @@ impl Maintenance {
                 self.again = true;
             }
             self.pending = true;
-        }
-    }
-
-    /// The one-second tick gives a turn again to each due room whose lock a reader held when
-    /// the sweep came to it, and to no other room (ADR-056 D-6.6).
-    pub(super) fn retry_locked(&mut self) {
-        for room in std::mem::take(&mut self.locked) {
-            self.leave_more(room, true);
         }
     }
 
@@ -588,10 +577,9 @@ impl Node {
             .await;
             return;
         }
-        let Ok(mut channel) = shared.try_lock() else {
-            self.governance_work.locked.insert(room);
-            return;
-        };
+        // A due room joins the same FIFO queue as its readers. Repeated try_lock on the tick
+        // never joins that queue and can starve trust reconciliation while readers keep moving.
+        let mut channel = shared.lock().await;
         let generation = self.trust_generation;
         if channel.is_poisoned() {
             return;

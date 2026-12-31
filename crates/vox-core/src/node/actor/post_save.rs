@@ -300,7 +300,6 @@ pub(super) struct AppendPending {
     governance_owed: bool,
     result: Arc<std::sync::Mutex<Completion<Returned>>>,
     task: tokio::task::JoinHandle<()>,
-    room_lock_wake: Option<PendingRoomLockWake>,
     reply: oneshot::Sender<Outcome>,
     kind: ReplyKind,
     #[cfg(feature = "mutant-sender")]
@@ -947,7 +946,6 @@ impl Node {
                 governance_owed: false,
                 result,
                 task,
-                room_lock_wake: None,
                 reply,
                 kind,
                 #[cfg(feature = "mutant-sender")]
@@ -1025,22 +1023,9 @@ impl Node {
                 .get(&room)
                 .is_some_and(|current| Arc::ptr_eq(current, &pending.instance));
         let shared = Arc::clone(&pending.instance);
-        let Ok(mut channel) = shared.try_lock() else {
-            pending
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .value = Some(returned);
-            if let Some(Pending::Append(pending)) = self.pending_posts.get_mut(&room) {
-                PendingRoomLockWake::arm(
-                    &mut pending.room_lock_wake,
-                    &pending.result,
-                    &shared,
-                    &self.post_save_wake,
-                );
-            }
-            return;
-        };
+        // Consume the FIFO acquisition and install immediately. A release-only wake followed by
+        // try_lock can lose every turn to queued readers, leaving a committed save pending.
+        let mut channel = shared.lock().await;
         let pending = self.pending_posts.remove(&room);
         let Some(Pending::Append(pending)) = pending else {
             return;
@@ -1300,7 +1285,6 @@ impl Node {
                     continue;
                 }
             };
-            drop(pending.room_lock_wake);
             tokio::spawn(async move {
                 let _secret = pending._secret;
                 let _slot = pending._slot;
