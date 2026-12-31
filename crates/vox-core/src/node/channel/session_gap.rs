@@ -11,6 +11,32 @@ use serde::{Deserialize, Serialize};
 
 const CHECKPOINT: u64 = 37;
 const REVISION: u64 = 38;
+#[cfg(not(feature = "authority-candidate"))]
+const AUTHOR_DEBTS: u64 = 40;
+#[cfg(not(feature = "authority-candidate"))]
+const MAX_AUTHOR_DEBTS: usize = super::AUTHORS_HARD_LIMIT + super::MAX_AUTHORS;
+#[cfg(not(feature = "authority-candidate"))]
+const MAX_AUTHOR_INTERVALS: usize = 32;
+#[cfg(not(feature = "authority-candidate"))]
+const CBOR_UINT: usize = 9;
+#[cfg(not(feature = "authority-candidate"))]
+const CBOR_HASH: usize = 2 + 32;
+#[cfg(not(feature = "authority-candidate"))]
+const CBOR_COORD: usize = 1 + 3 * CBOR_UINT;
+#[cfg(not(feature = "authority-candidate"))]
+const CBOR_POINT: usize = 1 + CBOR_COORD + CBOR_HASH;
+#[cfg(not(feature = "authority-candidate"))]
+const MAX_ENCODED_DEBT: usize = 1
+    + CBOR_HASH
+    + 3 * CBOR_UINT
+    + (1 + CBOR_UINT + 1 + 2 * CBOR_UINT)
+    + (1 + 1 + CBOR_POINT)
+    + CBOR_POINT
+    + (1 + CBOR_POINT);
+#[cfg(not(feature = "authority-candidate"))]
+const DEBT_HEADER: usize = 1 + 3 * CBOR_UINT;
+#[cfg(not(feature = "authority-candidate"))]
+const _: () = assert!(MAX_ENCODED_DEBT * MAX_AUTHOR_DEBTS + DEBT_HEADER <= MAX_BYTES);
 const AUDIT_BASE: u64 = 0xc000_0000_0000_0000;
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_GAPS: usize = 32;
@@ -104,6 +130,554 @@ impl Default for State {
 
 fn bad() -> Error {
     Error::MalformedAtRest("private Session gap checkpoint")
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(crate) const DEBT_UNAVAILABLE: &str = "private Session recovery debt is unavailable";
+#[cfg(not(feature = "authority-candidate"))]
+pub(crate) const DEBT_CORRUPT: &str = "private Session recovery debt checkpoint is unreadable";
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorPoint {
+    pub at: crate::node::sessionstream::scoped::Coordinate,
+    pub hash: Digest32,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthorLower {
+    Cached {
+        point: AuthorPoint,
+    },
+    GrantFloor {
+        at: crate::node::sessionstream::scoped::Coordinate,
+    },
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+impl AuthorLower {
+    pub(crate) fn at(self) -> crate::node::sessionstream::scoped::Coordinate {
+        match self {
+            Self::Cached { point } => point.at,
+            Self::GrantFloor { at } => at,
+        }
+    }
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorDebt {
+    pub author: Digest32,
+    pub epoch: u64,
+    pub author_membership: u64,
+    pub reader_membership: u64,
+    pub grant: super::private_policy::Grant,
+    pub lower: AuthorLower,
+    pub upper: AuthorPoint,
+    pub probe: Option<AuthorPoint>,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy)]
+pub(crate) struct AuthorBasis {
+    pub author: Digest32,
+    pub epoch: u64,
+    pub author_membership: u64,
+    pub reader_membership: u64,
+    pub grant: super::private_policy::Grant,
+    pub lower: AuthorLower,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+impl AuthorBasis {
+    pub(crate) fn debt(self, upper: AuthorPoint) -> AuthorDebt {
+        AuthorDebt {
+            author: self.author,
+            epoch: self.epoch,
+            author_membership: self.author_membership,
+            reader_membership: self.reader_membership,
+            grant: self.grant,
+            lower: self.lower,
+            upper,
+            probe: None,
+        }
+    }
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Default)]
+struct AuthorDebts {
+    revision: u64,
+    debts: Vec<AuthorDebt>,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn debt_open(sek: &Sek, segment: &crate::atrest::store::SealedSegment) -> Result<AuthorDebts> {
+    let bytes =
+        open_segment(sek, SegmentKind::KeyMaterial, AUTHOR_DEBTS, segment).map_err(|error| {
+            match error {
+                Error::MalformedAtRest(_) | Error::AtRestUnlockFailed => {
+                    Error::StreamRefused(DEBT_CORRUPT)
+                }
+                other => other,
+            }
+        })?;
+    let parsed = (|| -> Result<AuthorDebts> {
+        use crate::node::sessionstream::scoped::Coordinate;
+        fn point(d: &mut Decoder<'_>) -> Result<AuthorPoint> {
+            if d.array()? != 2 {
+                return Err(Error::StreamRefused(DEBT_CORRUPT));
+            }
+            Ok(AuthorPoint {
+                at: Coordinate::read(d)?,
+                hash: d
+                    .bytes()?
+                    .try_into()
+                    .map_err(|_| Error::StreamRefused(DEBT_CORRUPT))?,
+            })
+        }
+        let mut d = Decoder::new(&bytes);
+        if d.array()? != 3 || d.uint()? != 1 {
+            return Err(Error::StreamRefused(DEBT_CORRUPT));
+        }
+        let revision = d.uint()?;
+        let count = d.array()?;
+        if count > MAX_AUTHOR_DEBTS {
+            return Err(Error::StreamRefused(DEBT_CORRUPT));
+        }
+        let mut debts = Vec::with_capacity(count);
+        for _ in 0..count {
+            if d.array()? != 8 {
+                return Err(Error::StreamRefused(DEBT_CORRUPT));
+            }
+            let author = d
+                .bytes()?
+                .try_into()
+                .map_err(|_| Error::StreamRefused(DEBT_CORRUPT))?;
+            let epoch = d.uint()?;
+            let author_membership = d.uint()?;
+            let reader_membership = d.uint()?;
+            if d.array()? != 3 {
+                return Err(Error::StreamRefused(DEBT_CORRUPT));
+            }
+            let grant = super::private_policy::Grant {
+                membership: d.uint()?,
+                start: super::private_policy::Position {
+                    generation: d.uint()?,
+                    iteration: d.uint()?,
+                },
+            };
+            if d.array()? != 2 {
+                return Err(Error::StreamRefused(DEBT_CORRUPT));
+            }
+            let lower = match d.uint()? {
+                0 => AuthorLower::Cached {
+                    point: point(&mut d)?,
+                },
+                1 => AuthorLower::GrantFloor {
+                    at: Coordinate::read(&mut d)?,
+                },
+                _ => return Err(Error::StreamRefused(DEBT_CORRUPT)),
+            };
+            let upper = point(&mut d)?;
+            let probe = match d.array()? {
+                0 => None,
+                1 => Some(point(&mut d)?),
+                _ => return Err(Error::StreamRefused(DEBT_CORRUPT)),
+            };
+            debts.push(AuthorDebt {
+                author,
+                epoch,
+                author_membership,
+                reader_membership,
+                grant,
+                lower,
+                upper,
+                probe,
+            });
+        }
+        d.finish()?;
+        Ok(AuthorDebts { revision, debts })
+    })();
+    let state = parsed.map_err(|_| Error::StreamRefused(DEBT_CORRUPT))?;
+    let mut counts = std::collections::BTreeMap::new();
+    for debt in &state.debts {
+        let count = counts.entry(debt.author).or_insert(0usize);
+        *count += 1;
+        if *count > MAX_AUTHOR_INTERVALS {
+            return Err(Error::StreamRefused(DEBT_CORRUPT));
+        }
+        let lower = debt.lower.at();
+        if debt.epoch != lower.epoch
+            || debt.epoch != debt.upper.at.epoch
+            || lower > debt.upper.at
+            || debt.probe.is_some_and(|probe| {
+                probe.at.epoch != debt.epoch || probe.at <= lower || probe.at >= debt.upper.at
+            })
+            || (lower.generation, lower.iteration)
+                < (debt.grant.start.generation, debt.grant.start.iteration)
+            || matches!(debt.lower, AuthorLower::GrantFloor { at }
+                if (at.generation, at.iteration)
+                    != (debt.grant.start.generation, debt.grant.start.iteration))
+        {
+            return Err(Error::StreamRefused(DEBT_CORRUPT));
+        }
+    }
+    Ok(state)
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn read_debts(snapshot: &Snapshot, sek: &Sek, room: &Digest32) -> Result<AuthorDebts> {
+    match snapshot
+        .get_segment_bounded(room, SegmentKind::KeyMaterial, AUTHOR_DEBTS, MAX_BYTES)
+        .map_err(|error| match error {
+            Error::MalformedAtRest(_) => Error::StreamRefused(DEBT_CORRUPT),
+            other => other,
+        })? {
+        Some(segment) => debt_open(sek, &segment),
+        None => Ok(AuthorDebts::default()),
+    }
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn read_debts_in(batch: &Batch<'_>, sek: &Sek, room: &Digest32) -> Result<AuthorDebts> {
+    match batch
+        .get_segment_bounded(room, SegmentKind::KeyMaterial, AUTHOR_DEBTS, MAX_BYTES)
+        .map_err(|error| match error {
+            Error::MalformedAtRest(_) => Error::StreamRefused(DEBT_CORRUPT),
+            other => other,
+        })? {
+        Some(segment) => debt_open(sek, &segment),
+        None => Ok(AuthorDebts::default()),
+    }
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn save_debts(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    state: &mut AuthorDebts,
+) -> Result<()> {
+    state.revision = state
+        .revision
+        .checked_add(1)
+        .ok_or(Error::StreamRefused(DEBT_UNAVAILABLE))?;
+    let mut e = Encoder::new();
+    e.array(3)
+        .uint(1)
+        .uint(state.revision)
+        .array(state.debts.len());
+    for debt in &state.debts {
+        e.array(8)
+            .bytes(&debt.author)
+            .uint(debt.epoch)
+            .uint(debt.author_membership)
+            .uint(debt.reader_membership)
+            .array(3)
+            .uint(debt.grant.membership)
+            .uint(debt.grant.start.generation)
+            .uint(debt.grant.start.iteration);
+        match debt.lower {
+            AuthorLower::Cached { point } => {
+                e.array(2).uint(0).array(2);
+                point.at.put(&mut e);
+                e.bytes(&point.hash);
+            }
+            AuthorLower::GrantFloor { at } => {
+                e.array(2).uint(1);
+                at.put(&mut e);
+            }
+        }
+        e.array(2);
+        debt.upper.at.put(&mut e);
+        e.bytes(&debt.upper.hash)
+            .array(usize::from(debt.probe.is_some()));
+        if let Some(point) = debt.probe {
+            e.array(2);
+            point.at.put(&mut e);
+            e.bytes(&point.hash);
+        }
+    }
+    let bytes = e.finish();
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt capacity",
+        ));
+    }
+    let sealed = seal_segment(sek, SegmentKind::KeyMaterial, AUTHOR_DEBTS, &bytes)?;
+    batch.put_segment(room, SegmentKind::KeyMaterial, AUTHOR_DEBTS, &sealed)
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(crate) fn author_debts(
+    snapshot: &Snapshot,
+    sek: &Sek,
+    room: &Digest32,
+) -> Result<(u64, Vec<AuthorDebt>)> {
+    let state = read_debts(snapshot, sek, room)?;
+    Ok((state.revision, state.debts))
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn same_author_basis(a: &AuthorDebt, b: &AuthorDebt) -> bool {
+    a.author == b.author
+        && a.epoch == b.epoch
+        && a.author_membership == b.author_membership
+        && a.reader_membership == b.reader_membership
+        && a.grant == b.grant
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn union_author_debt(old: &mut AuthorDebt, new: AuthorDebt) -> Result<()> {
+    if old.upper.at == new.upper.at && old.upper.hash != new.upper.hash {
+        return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+    }
+    if let (AuthorLower::Cached { point: a }, AuthorLower::Cached { point: b }) =
+        (old.lower, new.lower)
+    {
+        if a.at == b.at && a.hash != b.hash {
+            return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+        }
+    }
+    if new.lower.at() < old.lower.at()
+        || (new.lower.at() == old.lower.at() && matches!(new.lower, AuthorLower::GrantFloor { .. }))
+    {
+        old.lower = new.lower;
+    }
+    if new.upper.at > old.upper.at {
+        old.upper = new.upper;
+    }
+    old.probe = None;
+    Ok(())
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn compact_author_debts(
+    state: &mut AuthorDebts,
+    author: Option<Digest32>,
+    excluded: Option<AuthorDebt>,
+) -> Result<bool> {
+    let mut counts = std::collections::BTreeMap::new();
+    for debt in &state.debts {
+        if author.is_none_or(|author| author == debt.author) && excluded != Some(*debt) {
+            *counts.entry(debt.author).or_insert(0usize) += 1;
+        }
+    }
+    let mut authors: Vec<_> = counts.into_iter().collect();
+    authors.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (author, _) in authors {
+        for i in 0..state.debts.len() {
+            if state.debts[i].author != author || excluded == Some(state.debts[i]) {
+                continue;
+            }
+            if let Some(j) = (i + 1..state.debts.len()).find(|j| {
+                excluded != Some(state.debts[*j])
+                    && same_author_basis(&state.debts[i], &state.debts[*j])
+            }) {
+                let removed = state.debts.remove(j);
+                union_author_debt(&mut state.debts[i], removed)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(super) fn register_author_debt(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    debt: AuthorDebt,
+) -> Result<(bool, bool)> {
+    let mut state = read_debts_in(batch, sek, room)?;
+    let mut retired = false;
+    let current_start = (debt.grant.start.generation, debt.grant.start.iteration);
+    state.debts.retain(|old| {
+        let refused = old.author == debt.author
+            && old.epoch == debt.epoch
+            && old.author_membership == debt.author_membership
+            && (old.reader_membership != debt.reader_membership || old.grant != debt.grant)
+            && (old.upper.at.generation, old.upper.at.iteration) < current_start;
+        retired |= refused;
+        !refused
+    });
+    let same = |old: &AuthorDebt| same_author_basis(old, &debt);
+    for old in &state.debts {
+        if same(old) && old.upper.at == debt.upper.at && old.upper.hash != debt.upper.hash {
+            return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+        }
+        if same(old) {
+            if let (AuthorLower::Cached { point: a }, AuthorLower::Cached { point: b }) =
+                (old.lower, debt.lower)
+            {
+                if a.at == b.at && a.hash != b.hash {
+                    return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+                }
+            }
+            let covers_lower = old.lower.at() < debt.lower.at()
+                || (old.lower.at() == debt.lower.at()
+                    && (matches!(old.lower, AuthorLower::GrantFloor { .. })
+                        || matches!(debt.lower, AuthorLower::Cached { .. })));
+            if covers_lower && old.upper.at >= debt.upper.at {
+                if retired {
+                    save_debts(batch, sek, room, &mut state)?;
+                }
+                return Ok((retired, retired));
+            }
+        }
+    }
+    if state
+        .debts
+        .iter()
+        .filter(|old| old.author == debt.author)
+        .count()
+        >= MAX_AUTHOR_INTERVALS
+    {
+        if let Some(old) = state.debts.iter_mut().find(|old| same(old)) {
+            union_author_debt(old, debt)?;
+            save_debts(batch, sek, room, &mut state)?;
+            return Ok((true, retired));
+        }
+        if !compact_author_debts(&mut state, Some(debt.author), None)? {
+            return Err(Error::StreamRefused(
+                "private Session recovery debt capacity",
+            ));
+        }
+    }
+    if state.debts.len() >= MAX_AUTHOR_DEBTS && !compact_author_debts(&mut state, None, None)? {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt capacity",
+        ));
+    }
+    state.debts.push(debt);
+    save_debts(batch, sek, room, &mut state)?;
+    Ok((true, retired))
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(super) fn split_author_debt(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    expected_revision: u64,
+    debt: AuthorDebt,
+    at: AuthorPoint,
+) -> Result<bool> {
+    let mut state = read_debts_in(batch, sek, room)?;
+    if state.revision != expected_revision
+        || at.at < debt.lower.at()
+        || (at.at == debt.lower.at() && matches!(debt.lower, AuthorLower::Cached { .. }))
+        || at.at >= debt.upper.at
+    {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ));
+    }
+    if state
+        .debts
+        .iter()
+        .filter(|item| item.author == debt.author)
+        .count()
+        >= MAX_AUTHOR_INTERVALS
+        && !compact_author_debts(&mut state, Some(debt.author), Some(debt))?
+    {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt capacity",
+        ));
+    }
+    if state.debts.len() >= MAX_AUTHOR_DEBTS && !compact_author_debts(&mut state, None, Some(debt))?
+    {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt capacity",
+        ));
+    }
+    let index = state
+        .debts
+        .iter()
+        .position(|item| *item == debt)
+        .ok_or(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ))?;
+    state.debts[index].lower = AuthorLower::Cached { point: at };
+    state.debts[index].probe = None;
+    state.debts.push(AuthorDebt {
+        upper: at,
+        probe: None,
+        ..debt
+    });
+    save_debts(batch, sek, room, &mut state)?;
+    Ok(true)
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(super) fn probe_author_debt(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    expected_revision: u64,
+    debt: AuthorDebt,
+    probe: Option<AuthorPoint>,
+) -> Result<bool> {
+    let mut state = read_debts_in(batch, sek, room)?;
+    if state.revision != expected_revision {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ));
+    }
+    let index = state
+        .debts
+        .iter()
+        .position(|item| *item == debt)
+        .ok_or(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ))?;
+    if let Some(point) = probe {
+        let previous = debt.probe.map_or(debt.upper.at, |old| old.at);
+        if point.at.epoch != debt.epoch || point.at <= debt.lower.at() || point.at >= previous {
+            return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+        }
+    }
+    state.debts[index].probe = probe;
+    save_debts(batch, sek, room, &mut state)?;
+    Ok(true)
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+pub(super) fn advance_author_debt(
+    batch: &mut Batch<'_>,
+    sek: &Sek,
+    room: &Digest32,
+    expected_revision: u64,
+    debt: AuthorDebt,
+    upper: Option<AuthorPoint>,
+) -> Result<bool> {
+    let mut state = read_debts_in(batch, sek, room)?;
+    if state.revision != expected_revision {
+        return Err(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ));
+    }
+    let at = state
+        .debts
+        .iter()
+        .position(|item| *item == debt)
+        .ok_or(Error::StreamRefused(
+            "private Session recovery debt changed",
+        ))?;
+    if let Some(upper) = upper {
+        if upper.at >= debt.upper.at || upper.at < debt.lower.at() {
+            return Err(Error::StreamRefused(DEBT_UNAVAILABLE));
+        }
+        state.debts[at].upper = upper;
+        state.debts[at].probe = None;
+    } else {
+        state.debts.remove(at);
+    }
+    save_debts(batch, sek, room, &mut state)?;
+    Ok(true)
 }
 
 fn parse(bytes: &[u8]) -> Result<State> {

@@ -67,10 +67,23 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
     let mut ticks = c.serving.private_ticks();
     let mut peer_have = c.holdings.open(c.room, c.peer, &c.conn);
     let mut frontier = c.frontier.private_news_watch();
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_choice = None;
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_waiting: Vec<(crate::node::channel::session_gap::AuthorDebt, bool)> = Vec::new();
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_scan_tick = None;
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_dirty = true;
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_after = None;
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut debt_faulted = false;
     // Read pins and status refreshes also publish RoomSnapshot. Watching those here
     // makes a completed directory scan wake itself through the actor's next view.
     // Private work has its own tick, capability, receipt and frontier edges.
-    loop {
+    #[cfg_attr(feature = "authority-candidate", allow(unused_labels))]
+    'connection: loop {
         let capability = *support.borrow_and_update();
         let tick = *ticks.borrow_and_update();
         peer_have.borrow_and_update();
@@ -99,6 +112,213 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
                 }
             }
         }
+        #[cfg(not(feature = "authority-candidate"))]
+        if std::mem::take(&mut asking.debt_registered) {
+            debt_dirty = true;
+            debt_scan_tick = None;
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        if !asking.debt_key_news.is_empty() {
+            debt_waiting.retain(|(debt, _)| {
+                !asking.debt_key_news.iter().any(|(author, generation)| {
+                    *author == debt.author
+                        && *generation >= debt.lower.at().generation
+                        && *generation <= debt.upper.at.generation
+                })
+            });
+            asking.debt_key_news.clear();
+            debt_scan_tick = None;
+            debt_dirty = true;
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        if member && capability.is_some() && !debt_faulted {
+            if debt_choice.is_none() && debt_dirty && debt_scan_tick != Some(tick) {
+                debt_scan_tick = Some(tick);
+                match private_exchange::author_debts(&c.serving, c.room, c.epoch, c.peer).await {
+                    Ok(Some((revision, mut debts))) => {
+                        debt_dirty = false;
+                        debt_waiting.retain(|(old, discovering)| {
+                            debts.iter().any(|debt| {
+                                same_debt(*old, *debt)
+                                    || (!*discovering && blocked_union(*old, *debt))
+                            })
+                        });
+                        debts.retain(|debt| {
+                            !debt_waiting.iter().any(|(old, discovering)| {
+                                !*discovering && blocked_union(*old, *debt)
+                            })
+                        });
+                        debts.sort_unstable_by_key(|debt| (debt.author, debt.upper.at));
+                        let selected = debts
+                            .iter()
+                            .position(|debt| debt_after.is_none_or(|at| debt.author > at))
+                            .or_else(|| (!debts.is_empty()).then_some(0));
+                        if let Some(index) = selected {
+                            let debt = debts[index];
+                            debt_after = Some(debt.author);
+                            debt_choice = Some((revision, debt));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if matches!(
+                            &error,
+                            crate::error::Error::StreamRefused(
+                                crate::node::channel::session_gap::DEBT_CORRUPT
+                            )
+                        ) {
+                            debt_faulted = true;
+                        }
+                        crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                            status.note_failure(error.to_string())
+                        });
+                    }
+                }
+            }
+            if asking.archive_receipt.is_none()
+                && !asking
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| work.receipt || matches!(work.selection, Selection::Policy))
+                && c.holdings
+                    .scoped_due_receipts(c.room, c.peer, c.conn.serial())
+                    .is_empty()
+            {
+                if let Some((revision, debt)) = debt_choice {
+                    let mut ticket = c
+                        .budget
+                        .enqueue(c.node, crate::node::history_budget::Lane::Archive);
+                    let job = loop {
+                        let wake = ticket.wake();
+                        if c.fence.is_retired() {
+                            drop(ticket);
+                            return;
+                        }
+                        let changed = (
+                            support.has_changed(),
+                            ticks.has_changed(),
+                            peer_have.has_changed(),
+                            frontier.has_changed(),
+                        );
+                        if changed.0.is_err()
+                            || changed.1.is_err()
+                            || changed.2.is_err()
+                            || changed.3.is_err()
+                        {
+                            drop(ticket);
+                            return;
+                        }
+                        if matches!(changed.2, Ok(true)) {
+                            debt_dirty = true;
+                            debt_scan_tick = None;
+                        }
+                        if !c.cell.current().is_some_and(|snapshot| {
+                            snapshot.epoch() == c.epoch && snapshot.is_member(&c.peer)
+                        }) || support.borrow().is_none()
+                            || asking.archive_receipt.is_some()
+                            || asking.work.as_ref().is_some_and(|work| {
+                                work.receipt || matches!(work.selection, Selection::Policy)
+                            })
+                            || !c
+                                .holdings
+                                .scoped_due_receipts(c.room, c.peer, c.conn.serial())
+                                .is_empty()
+                            || matches!(changed.0, Ok(true))
+                            || matches!(changed.1, Ok(true))
+                            || matches!(changed.2, Ok(true))
+                            || matches!(changed.3, Ok(true))
+                        {
+                            drop(ticket);
+                            continue 'connection;
+                        }
+                        if let Some(job) = ticket.try_admit() {
+                            drop(ticket);
+                            break Some(job);
+                        }
+                        if more {
+                            drop(ticket);
+                            break None;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = c.fence.retired() => {
+                                drop(ticket);
+                                return;
+                            }
+                            changed = support.changed() => {
+                                drop(ticket);
+                                if changed.is_err() { return; }
+                                continue 'connection;
+                            }
+                            changed = ticks.changed() => {
+                                drop(ticket);
+                                if changed.is_err() { return; }
+                                continue 'connection;
+                            }
+                            changed = peer_have.changed() => {
+                                drop(ticket);
+                                if changed.is_err() { return; }
+                                debt_dirty = true;
+                                debt_scan_tick = None;
+                                continue 'connection;
+                            }
+                            changed = frontier.changed() => {
+                                drop(ticket);
+                                if changed.is_err() { return; }
+                                continue 'connection;
+                            }
+                            () = wake => {}
+                        }
+                    };
+                    if let Some(job) = job {
+                        debt_choice = None;
+                        let discovering = debt_waiting
+                            .iter()
+                            .any(|(old, discovery)| same_debt(*old, debt) && *discovery);
+                        match asking.debt_turn(c, revision, debt, job, discovering).await {
+                            Ok(DebtTurn::Progress) => {
+                                debt_waiting.retain(|(old, _)| !same_debt(*old, debt));
+                                debt_scan_tick = None;
+                                debt_dirty = true;
+                            }
+                            Ok(DebtTurn::Discover) => {
+                                debt_waiting.retain(|(old, _)| !same_debt(*old, debt));
+                                debt_waiting.push((debt, true));
+                                debt_scan_tick = None;
+                                debt_dirty = true;
+                            }
+                            Ok(DebtTurn::Deferred) => debt_waiting.push((debt, false)),
+                            Err(crate::error::Error::StreamRefused(
+                                "private Session recovery debt changed",
+                            )) => {
+                                debt_scan_tick = None;
+                                debt_dirty = true;
+                            }
+                            Err(error) => {
+                                debt_waiting.push((debt, false));
+                                if matches!(
+                                    &error,
+                                    crate::error::Error::StreamRefused(
+                                        crate::node::channel::session_gap::DEBT_CORRUPT
+                                    )
+                                ) {
+                                    debt_faulted = true;
+                                }
+                                crate::node::status::SyncBook::with(
+                                    &c.book,
+                                    c.room,
+                                    c.peer,
+                                    |status| status.note_failure(error.to_string()),
+                                );
+                            }
+                        }
+                        more = true;
+                    }
+                }
+            }
+        } else {
+            debt_choice = None;
+        }
         if c.fence.is_retired() {
             return;
         }
@@ -111,7 +331,11 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
             () = c.fence.retired() => return,
             changed = support.changed() => if changed.is_err() { return; },
             changed = ticks.changed() => if changed.is_err() { return; },
-            changed = peer_have.changed() => if changed.is_err() { return; },
+            changed = peer_have.changed() => {
+                if changed.is_err() { return; }
+                #[cfg(not(feature = "authority-candidate"))]
+                { debt_dirty = true; debt_scan_tick = None; }
+            },
             changed = frontier.changed() => if changed.is_err() { return; },
         }
     }
@@ -236,6 +460,61 @@ pub(super) struct Asking {
     offer_retries: BTreeMap<Digest32, OfferRetry>,
     retry_fetches: BTreeMap<Digest32, Selection>,
     retry_ready: BTreeMap<Digest32, Selection>,
+    #[cfg(not(feature = "authority-candidate"))]
+    retry_after: Option<Digest32>,
+    #[cfg(not(feature = "authority-candidate"))]
+    retry_yield_hint: bool,
+    #[cfg(not(feature = "authority-candidate"))]
+    debt_key_news: Vec<(Digest32, u64)>,
+    #[cfg(not(feature = "authority-candidate"))]
+    debt_registered: bool,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+enum DebtTurn {
+    Progress,
+    Discover,
+    Deferred,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn same_debt(
+    a: crate::node::channel::session_gap::AuthorDebt,
+    b: crate::node::channel::session_gap::AuthorDebt,
+) -> bool {
+    a.author == b.author
+        && a.epoch == b.epoch
+        && a.author_membership == b.author_membership
+        && a.reader_membership == b.reader_membership
+        && a.grant == b.grant
+        && a.lower == b.lower
+        && a.upper == b.upper
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn blocked_union(
+    blocked: crate::node::channel::session_gap::AuthorDebt,
+    candidate: crate::node::channel::session_gap::AuthorDebt,
+) -> bool {
+    blocked.author == candidate.author
+        && blocked.epoch == candidate.epoch
+        && blocked.author_membership == candidate.author_membership
+        && blocked.reader_membership == candidate.reader_membership
+        && blocked.grant == candidate.grant
+        && candidate.lower.at() <= blocked.lower.at()
+        && candidate.upper.at >= blocked.upper.at
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+fn debt_adjacent(lower: crate::node::channel::session_gap::AuthorLower, upper: Coordinate) -> bool {
+    match lower {
+        crate::node::channel::session_gap::AuthorLower::Cached { point } => {
+            point.at.epoch == upper.epoch
+                && point.at.generation == upper.generation
+                && point.at.iteration.checked_add(1) == Some(upper.iteration)
+        }
+        crate::node::channel::session_gap::AuthorLower::GrantFloor { at } => at == upper,
+    }
 }
 
 impl Asking {
@@ -280,25 +559,28 @@ impl Asking {
                         refresh_offer: false,
                     });
                 }
-            } else if let Some((author, selection)) = self.retry_ready.pop_first() {
-                self.work = Some(Work {
-                    author,
-                    selection,
-                    held: Vec::new(),
-                    unopenable: None,
-                    receipt: false,
-                    refresh_offer: false,
-                });
-            } else if let Some(hint) = c
-                .holdings
-                .scoped_hints(c.room, c.peer, serial)
-                .into_iter()
-                .next()
-            {
-                if let Some(hint) = c
-                    .holdings
-                    .scoped_take_hint(c.room, c.peer, serial, hint.author)
-                {
+            } else {
+                #[cfg(not(feature = "authority-candidate"))]
+                let yield_hint = self.retry_yield_hint;
+                #[cfg(feature = "authority-candidate")]
+                let yield_hint = false;
+                let hint = if yield_hint || self.retry_ready.is_empty() {
+                    c.holdings
+                        .scoped_hints(c.room, c.peer, serial)
+                        .into_iter()
+                        .next()
+                        .and_then(|hint| {
+                            c.holdings
+                                .scoped_take_hint(c.room, c.peer, serial, hint.author)
+                        })
+                } else {
+                    None
+                };
+                if let Some(hint) = hint {
+                    #[cfg(not(feature = "authority-candidate"))]
+                    {
+                        self.retry_yield_hint = false;
+                    }
                     let selection = if cfg!(feature = "authority-candidate")
                         && current_supported
                         && hint.author == c.peer
@@ -321,6 +603,46 @@ impl Asking {
                         receipt: false,
                         refresh_offer: false,
                     });
+                } else {
+                    #[cfg(not(feature = "authority-candidate"))]
+                    let next = self
+                        .retry_after
+                        .and_then(|after| {
+                            self.retry_ready
+                                .range((
+                                    std::ops::Bound::Excluded(after),
+                                    std::ops::Bound::Unbounded,
+                                ))
+                                .next()
+                                .map(|(author, _)| *author)
+                        })
+                        .or_else(|| {
+                            self.retry_ready
+                                .first_key_value()
+                                .map(|(author, _)| *author)
+                        });
+                    #[cfg(feature = "authority-candidate")]
+                    let next = self
+                        .retry_ready
+                        .first_key_value()
+                        .map(|(author, _)| *author);
+                    if let Some((author, selection)) =
+                        next.and_then(|author| self.retry_ready.remove_entry(&author))
+                    {
+                        #[cfg(not(feature = "authority-candidate"))]
+                        {
+                            self.retry_after = Some(author);
+                            self.retry_yield_hint = true;
+                        }
+                        self.work = Some(Work {
+                            author,
+                            selection,
+                            held: Vec::new(),
+                            unopenable: None,
+                            receipt: false,
+                            refresh_offer: false,
+                        });
+                    }
                 }
             }
         }
@@ -407,24 +729,71 @@ impl Asking {
             Selection::Current { seen, .. } => Some(*seen),
             _ => None,
         };
-        let result =
-            match private_exchange::receive_page(&c.serving, c.peer, serial, prepared.ask, wire)
-                .await
-            {
-                Ok(result) => {
-                    self.offer_retries.remove(&author);
-                    result
+        let result = match private_exchange::receive_page(
+            &c.serving,
+            c.peer,
+            serial,
+            prepared.ask,
+            wire,
+            #[cfg(not(feature = "authority-candidate"))]
+            self.latest.get(&author).copied(),
+        )
+        .await
+        {
+            Ok(result) => {
+                self.offer_retries.remove(&author);
+                result
+            }
+            Err(error) => {
+                if receipt {
+                    c.holdings
+                        .scoped_policy_receipt_due(c.room, c.peer, serial, author);
                 }
-                Err(error) => {
-                    if receipt {
-                        c.holdings
-                            .scoped_policy_receipt_due(c.room, c.peer, serial, author);
+                #[cfg(not(feature = "authority-candidate"))]
+                let debt_refusal = matches!(
+                    &error,
+                    crate::error::Error::StreamRefused(
+                        "private Session recovery debt is unavailable"
+                            | "private Session recovery debt checkpoint is unreadable"
+                            | "private Session recovery debt capacity"
+                            | "private Session author index preparing"
+                    )
+                );
+                #[cfg(feature = "authority-candidate")]
+                let debt_refusal = false;
+                if debt_refusal {
+                    self.retry_fetches
+                        .entry(author)
+                        .or_insert_with(|| work.selection.clone());
+                    if matches!(
+                        &error,
+                        crate::error::Error::StreamRefused(
+                            "private Session author index preparing"
+                        )
+                    ) {
+                        self.retry_ready.insert(author, work.selection.clone());
                     }
+                } else {
                     self.work = Some(work);
-                    self.deferred_tick = Some(tick);
-                    return Err(error);
                 }
-            };
+                self.deferred_tick = Some(tick);
+                return Err(error);
+            }
+        };
+        #[cfg(not(feature = "authority-candidate"))]
+        {
+            self.debt_registered |= result.debt_registered;
+        }
+
+        #[cfg(not(feature = "authority-candidate"))]
+        if result.debt_refused {
+            crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+                status.note_failure(
+                    "Older private Session recovery was refused by the current Drive grant.".into(),
+                )
+            });
+        }
+
         if !receipt {
             if result.unavailable {
                 self.retry_fetches
@@ -440,6 +809,14 @@ impl Asking {
             }
         }
         if !result.offered_generations.is_empty() {
+            #[cfg(not(feature = "authority-candidate"))]
+            self.debt_key_news.extend(
+                result
+                    .installed_generations
+                    .iter()
+                    .copied()
+                    .map(|generation| (author, generation)),
+            );
             if let Some(selection) = self.retry_fetches.get(&author).cloned() {
                 self.retry_ready.insert(author, selection);
             }
@@ -517,6 +894,271 @@ impl Asking {
             self.work = self.continuation.take();
         }
         Ok(true)
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    async fn debt_turn(
+        &mut self,
+        c: &Connection,
+        revision: u64,
+        debt: crate::node::channel::session_gap::AuthorDebt,
+        job: crate::node::history_budget::Job,
+        discovering: bool,
+    ) -> Result<DebtTurn> {
+        use crate::node::channel::pending_upgrade::AuthorDebtWork;
+        use crate::node::channel::session_gap::AuthorLower;
+        let charge = job.reserve_or_pressure(crate::node::sessionstream::PAGE_ENVELOPE)?;
+        let (upper_cached, (job, charge)) = private_exchange::author_debt_cached(
+            &c.serving,
+            c.room,
+            c.epoch,
+            c.peer,
+            debt,
+            (job, charge),
+        )
+        .await?;
+        if upper_cached && debt.probe.is_some() {
+            drop((job, charge));
+            private_exchange::author_debt_change(
+                &c.serving,
+                c.room,
+                c.epoch,
+                c.peer,
+                AuthorDebtWork::Probe {
+                    revision,
+                    debt,
+                    point: None,
+                },
+            )
+            .await?;
+            return Ok(DebtTurn::Progress);
+        }
+        if upper_cached && debt_adjacent(debt.lower, debt.upper.at) {
+            drop((job, charge));
+            private_exchange::author_debt_change(
+                &c.serving,
+                c.room,
+                c.epoch,
+                c.peer,
+                AuthorDebtWork::Advance {
+                    revision,
+                    debt,
+                    upper: None,
+                },
+            )
+            .await?;
+            return Ok(DebtTurn::Progress);
+        }
+        let discovery = !upper_cached && discovering;
+        let selection = if discovery {
+            Selection::Before(debt.probe.map_or(debt.upper.at, |probe| probe.at))
+        } else if upper_cached {
+            Selection::Before(debt.upper.at)
+        } else {
+            Selection::Exact(vec![debt.upper.at])
+        };
+        let prepared = private_exchange::prepare_ask(
+            &c.serving,
+            c.room,
+            c.epoch,
+            c.peer,
+            debt.author,
+            selection,
+            Vec::new(),
+            None,
+            false,
+        )
+        .await?;
+        let wire = tokio::select! {
+            () = c.fence.retired() => return Ok(DebtTurn::Deferred),
+            result = scoped::pull(&c.conn, &prepared.ask, &c.store, prepared.authority) => result?,
+        };
+        let result = private_exchange::receive_author_debt_page(
+            &c.serving,
+            c.peer,
+            c.conn.serial(),
+            prepared.ask,
+            wire,
+            private_exchange::DebtPage { debt, discovery },
+            job,
+            charge,
+        )
+        .await?;
+        if !result.offered_generations.is_empty() || result.unopenable.is_some() {
+            self.debt_key_news.extend(
+                result
+                    .installed_generations
+                    .iter()
+                    .copied()
+                    .map(|generation| (debt.author, generation)),
+            );
+            self.archive_receipt = Some(Work {
+                author: debt.author,
+                selection: Selection::Policy,
+                held: result.offered_generations,
+                unopenable: result.unopenable,
+                receipt: true,
+                refresh_offer: result.unopenable.is_some(),
+            });
+        }
+        if discovery {
+            if let Some(point) = result
+                .debt_observation
+                .cached
+                .iter()
+                .max_by_key(|point| point.at)
+                .copied()
+            {
+                private_exchange::author_debt_change(
+                    &c.serving,
+                    c.room,
+                    c.epoch,
+                    c.peer,
+                    AuthorDebtWork::Split {
+                        revision,
+                        debt,
+                        at: point,
+                    },
+                )
+                .await?;
+                return Ok(DebtTurn::Progress);
+            }
+            let boundary_reached =
+                result
+                    .debt_observation
+                    .checked
+                    .iter()
+                    .any(|point| match debt.lower {
+                        AuthorLower::Cached { point: expected } => *point == expected,
+                        AuthorLower::GrantFloor { at } => point.at == at,
+                    });
+            if !boundary_reached {
+                if let Some(point) = result
+                    .debt_observation
+                    .checked
+                    .iter()
+                    .filter(|point| point.at > debt.lower.at())
+                    .min_by_key(|point| point.at)
+                    .copied()
+                {
+                    private_exchange::author_debt_change(
+                        &c.serving,
+                        c.room,
+                        c.epoch,
+                        c.peer,
+                        AuthorDebtWork::Probe {
+                            revision,
+                            debt,
+                            point: Some(point),
+                        },
+                    )
+                    .await?;
+                    return Ok(DebtTurn::Discover);
+                }
+            }
+            return Ok(DebtTurn::Deferred);
+        } else if !upper_cached {
+            if result.debt_observation.cached.contains(&debt.upper) {
+                return Ok(DebtTurn::Progress);
+            }
+            return Ok(DebtTurn::Discover);
+        } else {
+            let lower = debt.lower.at();
+            let crossed = result
+                .debt_observation
+                .checked
+                .iter()
+                .any(|point| match debt.lower {
+                    AuthorLower::Cached { point: expected } => *point == expected,
+                    AuthorLower::GrantFloor { at } => point.at == at,
+                });
+            let mut cached = result.debt_observation.cached;
+            cached.retain(|point| point.at > lower && point.at < debt.upper.at);
+            cached.sort_unstable_by_key(|point| point.at);
+            let mut checked: Vec<_> = result
+                .debt_observation
+                .checked
+                .into_iter()
+                .filter(|point| point.at >= lower && point.at < debt.upper.at)
+                .collect();
+            checked.sort_unstable_by_key(|point| point.at);
+            checked.push(debt.upper);
+            let contiguous = checked.windows(2).all(|pair| {
+                pair[0].at.epoch == pair[1].at.epoch
+                    && pair[0].at.generation == pair[1].at.generation
+                    && pair[0].at.iteration.checked_add(1) == Some(pair[1].at.iteration)
+            });
+            if !result.unavailable && result.unopenable.is_none() && contiguous {
+                if crossed {
+                    private_exchange::author_debt_change(
+                        &c.serving,
+                        c.room,
+                        c.epoch,
+                        c.peer,
+                        AuthorDebtWork::Advance {
+                            revision,
+                            debt,
+                            upper: None,
+                        },
+                    )
+                    .await?;
+                    return Ok(DebtTurn::Progress);
+                }
+                if let Some(point) = cached.first().copied() {
+                    private_exchange::author_debt_change(
+                        &c.serving,
+                        c.room,
+                        c.epoch,
+                        c.peer,
+                        AuthorDebtWork::Advance {
+                            revision,
+                            debt,
+                            upper: Some(point),
+                        },
+                    )
+                    .await?;
+                    return Ok(DebtTurn::Progress);
+                }
+            } else if let Some(point) = cached.first().copied() {
+                private_exchange::author_debt_change(
+                    &c.serving,
+                    c.room,
+                    c.epoch,
+                    c.peer,
+                    AuthorDebtWork::Split {
+                        revision,
+                        debt,
+                        at: point,
+                    },
+                )
+                .await?;
+                return Ok(DebtTurn::Progress);
+            }
+        }
+        if let Some(point) =
+            private_exchange::author_debt_split_point(&c.serving, c.room, c.epoch, c.peer, debt)
+                .await?
+        {
+            private_exchange::author_debt_change(
+                &c.serving,
+                c.room,
+                c.epoch,
+                c.peer,
+                AuthorDebtWork::Split {
+                    revision,
+                    debt,
+                    at: point,
+                },
+            )
+            .await?;
+            return Ok(DebtTurn::Progress);
+        }
+        crate::node::status::SyncBook::with(&c.book, c.room, c.peer, |status| {
+            status.note_failure(
+                "Earlier private Session coverage is unknown at a Drive generation boundary or unavailable source.".into(),
+            )
+        });
+        Ok(DebtTurn::Deferred)
     }
 
     /// One saved page retains its original request capability through network and native

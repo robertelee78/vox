@@ -107,6 +107,8 @@ enum Stage {
     },
     Delivered(Offline),
     Acknowledged,
+    /// An acknowledged delivery whose completion check waits for current governance.
+    ReceiptGovernance,
 }
 
 pub(super) struct Continuation {
@@ -171,6 +173,16 @@ impl Continuation {
 }
 
 impl Node {
+    /// A pending consent save still owns this pair's delivery marker.
+    pub(super) fn key_delivery_consent_pending(&self, room: Digest32, peer: Digest32) -> bool {
+        match self.pending_posts.get(&room) {
+            Some(post_save::Pending::Maintenance(pending)) => {
+                pending.consent().is_some_and(|next| next.target == peer)
+            }
+            _ => false,
+        }
+    }
+
     /// `target` answered a direct delivery of `generation`, selected under debt `revision`, as
     /// taken: save that exactly that generation left its set.
     pub(super) async fn begin_owned_pairwise_receipt(
@@ -827,7 +839,10 @@ impl Node {
         reply: Reply,
     ) {
         let fault = fault_of(&error);
-        if let Stage::Acknowledged = &continuation.stage {
+        if matches!(
+            &continuation.stage,
+            Stage::Acknowledged | Stage::ReceiptGovernance
+        ) {
             if let Some(reply) = reply {
                 let _ = reply.send(Outcome::Failed(fault));
             }
@@ -998,7 +1013,10 @@ impl Node {
             return;
         }
         if !continuation.attached(self, &room)
-            || (!matches!(&continuation.stage, Stage::Acknowledged) && !continuation.trusted(self))
+            || (!matches!(
+                &continuation.stage,
+                Stage::Acknowledged | Stage::ReceiptGovernance
+            ) && !continuation.trusted(self))
         {
             self.fail_owned_consent(
                 room,
@@ -1018,6 +1036,43 @@ impl Node {
                 return;
             }
         };
+        if matches!(&continuation.stage, Stage::ReceiptGovernance) {
+            match saved {
+                Saved::Projection(
+                    crate::node::channel::session_projection::ProjectionProgress::Governance(
+                        progress,
+                    ),
+                ) if progress.ready => {
+                    self.finish_receipt_after_governance(room, continuation, reply)
+                        .await;
+                }
+                Saved::Projection(
+                    crate::node::channel::session_projection::ProjectionProgress::Governance(
+                        progress,
+                    ),
+                ) if progress.pending => {
+                    self.begin_pending_maintenance(
+                        room,
+                        Work::Projection(
+                            crate::node::channel::session_projection::ProjectionWork::Governance,
+                        ),
+                        maintenance_save::Continuation::Consent(continuation),
+                        reply,
+                    )
+                    .await;
+                }
+                _ => {
+                    self.fail_owned_consent(
+                        room,
+                        Error::Profile("receipt governance projection stopped before readiness"),
+                        continuation,
+                        reply,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
         if matches!(
             &continuation.stage,
             Stage::RekeyGovernance { .. } | Stage::LogRekeyGovernance(_)
@@ -1254,10 +1309,8 @@ impl Node {
                 self.advance_owned_log_keys(room, next, keys).await;
             }
             (Stage::Acknowledged, Saved::Consent(consent_save::Effect::Delivered)) => {
-                self.settle_owned_key_receipt(room, &continuation).await;
-                if let Some(reply) = reply {
-                    let _ = reply.send(Outcome::Done);
-                }
+                self.finish_receipt_after_governance(room, continuation, reply)
+                    .await;
             }
             _ => {
                 if let Some(reply) = reply {
@@ -1273,25 +1326,30 @@ impl Node {
         }
         self.post_save_wake.notify_one();
     }
-    async fn settle_owned_key_receipt(&mut self, room: Digest32, continuation: &Continuation) {
-        let pending = {
-            let channel = continuation.instance.lock().await;
-            self.profile.as_ref().is_none_or(|profile| {
-                channel
-                    .key_delivery_pending(profile.store(), &continuation.target)
-                    .unwrap_or(true)
-            })
-        };
-        if !pending
-            && !self
-                .keys_in_flight
-                .contains_key(&(room, continuation.target))
-            && !self
-                .history_in_flight
-                .contains_key(&(room, continuation.target))
+    /// Keep the acknowledged receipt owner until its governance-dependent completion can be read.
+    async fn finish_receipt_after_governance(
+        &mut self,
+        room: Digest32,
+        mut continuation: Continuation,
+        reply: Reply,
+    ) {
+        if self
+            .finish_key_delivery_if_complete(room, continuation.target)
+            .await
+            == KeyDeliveryCompletion::Refreshing
         {
-            self.key_delivery_settling
-                .remove(&(room, continuation.target));
+            continuation.stage = Stage::ReceiptGovernance;
+            self.begin_pending_maintenance(
+                room,
+                Work::Projection(
+                    crate::node::channel::session_projection::ProjectionWork::Governance,
+                ),
+                maintenance_save::Continuation::Consent(continuation),
+                reply,
+            )
+            .await;
+        } else if let Some(reply) = reply {
+            let _ = reply.send(Outcome::Done);
         }
     }
 
@@ -1360,6 +1418,7 @@ impl Node {
             }
         };
         if keys.is_empty() {
+            self.settle_owned_log_marker(room, &continuation);
             return;
         }
         self.key_delivery_settling.insert((room, peer));
@@ -1446,9 +1505,17 @@ impl Node {
                 );
             }
         }
-        let pair = (room, continuation.target);
-        if !self.keys_in_flight.contains_key(&pair) && !self.history_in_flight.contains_key(&pair) {
-            self.key_delivery_settling.remove(&pair);
+        self.settle_owned_log_marker(room, continuation);
+    }
+
+    fn settle_owned_log_marker(&mut self, room: Digest32, continuation: &Continuation) {
+        if continuation.attached(self, &room) {
+            let pair = (room, continuation.target);
+            if !self.keys_in_flight.contains_key(&pair)
+                && !self.history_in_flight.contains_key(&pair)
+            {
+                self.key_delivery_settling.remove(&pair);
+            }
         }
     }
 }

@@ -45,6 +45,113 @@ pub(crate) struct DeliveryOriginals {
     pub cleanup: bool,
 }
 
+/// Retire only after the room reserved this exact policy and the writer fenced it.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::node::channel) fn retire_deliveries(
+    store: &Store,
+    sek: &crate::atrest::sek::Sek,
+    room: Digest32,
+    epoch: u64,
+    author: Digest32,
+    carrier: Digest32,
+    after: Option<u64>,
+    state: &State,
+    check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
+) -> Result<DeliveryOriginals> {
+    let mut batch = store.batch()?;
+    batch.ruled();
+    check(&batch)?;
+    let current = private_controls::read_in(
+        &batch,
+        sek,
+        &room,
+        Slot::Current {
+            author,
+            recipient: carrier,
+        },
+    )?
+    .ok_or(Error::StreamRefused(
+        "private delivery cleanup Current changed",
+    ))?;
+    if current.stamp != state.stamp || current.control.hash() != state.control.hash() {
+        return Err(Error::StreamRefused(
+            "private delivery cleanup Current changed",
+        ));
+    }
+    let snapshot = store.snapshot()?;
+    let page = private_controls::list_deliveries(&snapshot, sek, &room, &author, after, 32)?;
+    let mut empty = BTreeSet::new();
+    for saved in &page.deliveries {
+        if let Body::Delivery { mark, .. } = &saved.control.body {
+            let retired = matches!(&state.control.body, Body::State { effective, .. }
+                if mark.generation < effective.generation);
+            if retired
+                && matches!(
+                crate::node::channel::session_projection::private_index::author_generation_empty(
+                    &snapshot, sek, &room, &author, epoch, mark.generation,
+                )?,
+                crate::node::channel::session_projection::private_index::AuthorIndex::Ready(true)
+            ) {
+                empty.insert(mark.generation);
+            }
+        }
+    }
+    drop(snapshot);
+    let cleanup = private_controls::relay_retire_old_grants(
+        &mut batch,
+        sek,
+        &room,
+        &author,
+        carrier,
+        &state.control,
+        after,
+        32,
+    )?;
+    let mut removed = cleanup.removed;
+    let mut next = (!cleanup.complete).then_some(cleanup.next).flatten();
+    for generation in &empty {
+        let cleanup = private_controls::relay_retire_empty_generation(
+            &mut batch,
+            sek,
+            &room,
+            &author,
+            *generation,
+            after,
+            32,
+        )?;
+        removed += cleanup.removed;
+        if !cleanup.complete {
+            if let Some(at) = cleanup.next {
+                next = Some(next.map_or(at, |old| old.min(at)));
+            }
+        }
+    }
+    if !page.complete {
+        if let Some(at) = page.next {
+            next = Some(next.map_or(at, |old| old.min(at)));
+        }
+    }
+    let controls = page
+        .deliveries
+        .into_iter()
+        .filter(|saved| {
+            matches!(&saved.control.body, Body::Delivery { recipient, mark, .. }
+            if !empty.contains(&mark.generation)
+                && state.control.accepts_delivery(&saved.control, recipient))
+        })
+        .map(|saved| saved.control.wire())
+        .collect();
+    if removed != 0 {
+        check(&batch)?;
+        batch.commit()?;
+    }
+    Ok(DeliveryOriginals {
+        controls,
+        next,
+        cleanup: false,
+    })
+}
+
 pub(crate) struct OutgoingPage {
     pub rows: Vec<Outgoing>,
     pub next: Option<Digest32>,
@@ -422,18 +529,13 @@ impl ChannelState {
         Ok(held)
     }
 
-    /// Ordinary scans are read-only. A cleanup hint is retried with an already-acquired writer;
-    /// that pass selects and checks the live policy again while holding the room.
-    #[allow(clippy::too_many_arguments)] // Existing selection and optional writer carry the exact native authority.
+    /// Ordinary scans are read-only; a cleanup hint requires the owned retirement path.
     pub(crate) fn scoped_delivery_originals(
         &self,
         store: &Store,
-        batch: Option<crate::node::store::Batch<'_>>,
         author: Digest32,
         recipient: Digest32,
         after: Option<u64>,
-        trust: Option<[u8; crate::atrest::sek::NONCE_LEN]>,
-        removal: u64,
     ) -> Result<DeliveryOriginals> {
         let unavailable = || DeliveryOriginals {
             controls: Vec::new(),
@@ -468,71 +570,12 @@ impl ChannelState {
             }
         }
         drop(snapshot);
-        let (next, cleanup) = match batch {
-            None => {
-                let cleanup = page.deliveries.iter().any(|saved| {
-                    !matches!(&saved.control.body, Body::Delivery { recipient, mark, .. }
-                        if !empty.contains(&mark.generation)
-                            && state.control.accepts_delivery(&saved.control, recipient))
-                });
-                (page.next, cleanup)
-            }
-            Some(mut batch) => {
-                batch.ruled();
-                crate::node::channel::governance::check_removal_generation_in(
-                    &batch,
-                    &self.sek,
-                    &self.channel_id,
-                    removal,
-                )?;
-                if batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
-                    crate::node::trust::TRUST_META_KEY,
-                )? != trust
-                {
-                    return Err(Error::StreamRefused(
-                        "private delivery cleanup trust changed",
-                    ));
-                }
-                let cleanup = private_controls::relay_retire_old_grants(
-                    &mut batch,
-                    &self.sek,
-                    &self.channel_id,
-                    &author,
-                    self.me(),
-                    &state.control,
-                    after,
-                    32,
-                )?;
-                let mut removed = cleanup.removed;
-                let mut next = (!cleanup.complete).then_some(cleanup.next).flatten();
-                for generation in &empty {
-                    let cleanup = private_controls::relay_retire_empty_generation(
-                        &mut batch,
-                        &self.sek,
-                        &self.channel_id,
-                        &author,
-                        *generation,
-                        after,
-                        32,
-                    )?;
-                    removed += cleanup.removed;
-                    if !cleanup.complete {
-                        if let Some(at) = cleanup.next {
-                            next = Some(next.map_or(at, |old| old.min(at)));
-                        }
-                    }
-                }
-                if !page.complete {
-                    if let Some(at) = page.next {
-                        next = Some(next.map_or(at, |old| old.min(at)));
-                    }
-                }
-                if removed != 0 {
-                    batch.commit()?;
-                }
-                (next, false)
-            }
-        };
+        let cleanup = page.deliveries.iter().any(|saved| {
+            !matches!(&saved.control.body, Body::Delivery { recipient, mark, .. }
+                if !empty.contains(&mark.generation)
+                    && state.control.accepts_delivery(&saved.control, recipient))
+        });
+        let next = page.next;
         // Every eligible holder may retain these exact recipient-sealed originals.
         // A carrier cannot open another recipient's package or mint an old replacement.
         let controls = page.deliveries.into_iter().filter(|saved| {

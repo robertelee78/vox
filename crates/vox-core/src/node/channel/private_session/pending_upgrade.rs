@@ -22,6 +22,28 @@ pub(crate) enum Preparation {
     Complete,
 }
 
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy)]
+pub(crate) enum AuthorDebtWork {
+    Register(session_gap::AuthorDebt),
+    Advance {
+        revision: u64,
+        debt: session_gap::AuthorDebt,
+        upper: Option<session_gap::AuthorPoint>,
+    },
+    Split {
+        revision: u64,
+        debt: session_gap::AuthorDebt,
+        at: session_gap::AuthorPoint,
+    },
+    Probe {
+        revision: u64,
+        debt: session_gap::AuthorDebt,
+        point: Option<session_gap::AuthorPoint>,
+    },
+}
+
+#[allow(clippy::large_enum_variant)] // The bounded owned capsule avoids a second allocation.
 enum Work {
     Restore,
     AuthorIndex,
@@ -59,6 +81,16 @@ enum Work {
         at: u64,
     },
     ScopedServe(serve::ScopedServing),
+    #[cfg(not(feature = "authority-candidate"))]
+    AuthorDebt {
+        work: AuthorDebtWork,
+        policy: crate::node::channel::private_policy::exchange::State,
+    },
+    DeliveryRetire {
+        author: Digest32,
+        after: Option<u64>,
+        state: crate::node::channel::private_policy::exchange::State,
+    },
     Admit(serve::MediaAdmission),
     AuthorGap {
         selector: [u8; 16],
@@ -151,7 +183,11 @@ pub(crate) struct Saved {
     checked_record: bool,
     pub(crate) cached: Option<bool>,
     pub(crate) author_gap: Option<session_gap::GapRequest>,
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) debt_refused: bool,
     pub(crate) scoped_page: Option<serve::ScopedPage>,
+    pub(crate) delivery_originals:
+        Option<crate::node::channel::private_policy::exchange::DeliveryOriginals>,
     /// An image request's decision: what the admitted record's body may not outlive, or none.
     pub(crate) admitted: Option<Option<crate::node::sessionstream::Expiring>>,
     /// An author's Session controls became current in this step (`Work::Controls` completed
@@ -400,6 +436,402 @@ impl ChannelState {
         )
     }
 
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn scoped_author_debts(
+        &self,
+        store: &Store,
+        peer: Digest32,
+    ) -> Result<(u64, Vec<session_gap::AuthorDebt>)> {
+        self.prepare_scoped_probe(store, self.channel_id, self.epoch, &peer)?;
+        let (revision, debts) =
+            session_gap::author_debts(&store.snapshot()?, &self.sek, &self.channel_id)?;
+        let mut eligible = Vec::new();
+        for debt in debts {
+            if debt.epoch != self.epoch
+                || self.scoped_membership(debt.author) != Some(debt.author_membership)
+                || self.scoped_membership(self.me()) != Some(debt.reader_membership)
+            {
+                continue;
+            }
+            let Some(state) = self.scoped_policy(store, debt.author)? else {
+                continue;
+            };
+            if !self.scoped_holders_current(store, &state.control, peer, self.me())? {
+                continue;
+            }
+            if matches!(&state.control.body, crate::node::channel::private_policy::Body::State { holders, .. }
+                if holders.get(&self.me()) == Some(&debt.grant))
+            {
+                eligible.push(debt);
+            }
+        }
+        Ok((revision, eligible))
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn scoped_debt_stamp(
+        &self,
+        store: &Store,
+        peer: Digest32,
+        debt: session_gap::AuthorDebt,
+    ) -> Result<Option<crate::node::channel::private_policy::PolicyStamp>> {
+        if debt.epoch != self.epoch
+            || self.scoped_membership(debt.author) != Some(debt.author_membership)
+            || self.scoped_membership(self.me()) != Some(debt.reader_membership)
+            || !session_gap::author_debts(&store.snapshot()?, &self.sek, &self.channel_id)?
+                .1
+                .contains(&debt)
+        {
+            return Ok(None);
+        }
+        let Some(state) = self.scoped_policy(store, debt.author)? else {
+            return Ok(None);
+        };
+        if !self.scoped_holders_current(store, &state.control, peer, self.me())?
+            || !matches!(&state.control.body, crate::node::channel::private_policy::Body::State { holders, .. }
+                if holders.get(&self.me()) == Some(&debt.grant))
+        {
+            return Ok(None);
+        }
+        Ok(Some(state.stamp))
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn scoped_debt_original_present(
+        &self,
+        store: &Store,
+        author: Digest32,
+        point: session_gap::AuthorPoint,
+    ) -> Result<bool> {
+        let position = private_index::AuthorPosition {
+            epoch: point.at.epoch,
+            generation: point.at.generation,
+            iteration: point.at.iteration,
+        };
+        match private_index::author_exact(
+            &store.snapshot()?,
+            &self.sek,
+            &self.channel_id,
+            &author,
+            position,
+        )? {
+            private_index::AuthorIndex::Unready => Err(Error::StreamRefused(
+                "private Session author index preparing",
+            )),
+            private_index::AuthorIndex::Ready(None) => Ok(false),
+            private_index::AuthorIndex::Ready(Some(record)) if record.hash == point.hash => {
+                Ok(true)
+            }
+            private_index::AuthorIndex::Ready(Some(_)) => Err(Error::StreamRefused(
+                "private Session recovery original differs",
+            )),
+        }
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn scoped_debt_cached_page(
+        &self,
+        store: &Store,
+        peer: Digest32,
+        author: Digest32,
+        points: &[session_gap::AuthorPoint],
+    ) -> Result<Vec<bool>> {
+        let snapshot = store.snapshot()?;
+        let now = self.now_hint.max(
+            super::super::retention_clock::read_snapshot(&snapshot, &self.sek, &self.channel_id)?
+                .observed_ms,
+        );
+        let fence = entry_store::fence_snapshot(&snapshot, &self.sek, &self.channel_id);
+        let mut result = Vec::with_capacity(points.len());
+        for point in points {
+            let position = private_index::AuthorPosition {
+                epoch: point.at.epoch,
+                generation: point.at.generation,
+                iteration: point.at.iteration,
+            };
+            let found = private_index::author_exact(
+                &snapshot,
+                &self.sek,
+                &self.channel_id,
+                &author,
+                position,
+            )?;
+            let available =
+                match found {
+                    private_index::AuthorIndex::Unready => {
+                        return Err(Error::StreamRefused(
+                            "private Session author index preparing",
+                        ))
+                    }
+                    private_index::AuthorIndex::Ready(None) => false,
+                    private_index::AuthorIndex::Ready(Some(record)) => {
+                        if record.hash != point.hash {
+                            return Err(Error::StreamRefused(
+                                "private Session recovery original differs",
+                            ));
+                        }
+                        let saved = self.private_at_in(&snapshot, record.id)?.ok_or(
+                            Error::MalformedAtRest("private Session recovery anchor missing"),
+                        )?;
+                        if saved.record.hash() != record.hash {
+                            return Err(Error::MalformedAtRest(
+                                "private Session recovery anchor binding",
+                            ));
+                        }
+                        saved.row.is_some()
+                            && !expired(&saved, now, self.expiry(), &fence)?
+                            && self.scoped_record_permission(store, author, peer, &saved.record)?
+                                != crate::node::channel::private_policy::Permission::Refused
+                    }
+                };
+            result.push(available);
+        }
+        Ok(result)
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn scoped_debt_basis(
+        &self,
+        store: &Store,
+        peer: Digest32,
+        author: Digest32,
+        before: Option<crate::node::sessionstream::scoped::Coordinate>,
+        cached_hint: Option<crate::node::sessionstream::scoped::Coordinate>,
+    ) -> Result<session_gap::AuthorBasis> {
+        use crate::node::sessionstream::scoped::Coordinate;
+        let state = self
+            .scoped_policy(store, author)?
+            .ok_or(Error::StreamRefused(
+                "private Session recovery authority unavailable",
+            ))?;
+        if !self.scoped_holders_current(store, &state.control, peer, self.me())? {
+            return Err(Error::StreamRefused(
+                "private Session recovery authority unavailable",
+            ));
+        }
+        let crate::node::channel::private_policy::Body::State { holders, .. } = &state.control.body
+        else {
+            return Err(Error::StreamRefused(
+                "private Session recovery authority unavailable",
+            ));
+        };
+        let grant = *holders.get(&self.me()).ok_or(Error::StreamRefused(
+            "private Session recovery authority unavailable",
+        ))?;
+        let floor = Coordinate {
+            epoch: self.epoch,
+            generation: grant.start.generation,
+            iteration: grant.start.iteration,
+        };
+        let snapshot = store.snapshot()?;
+        let position = before.map(|at| private_index::AuthorPosition {
+            epoch: at.epoch,
+            generation: at.generation,
+            iteration: at.iteration,
+        });
+        let found = match position {
+            Some(at) => {
+                private_index::author_exact(&snapshot, &self.sek, &self.channel_id, &author, at)?
+            }
+            None => private_index::author_latest(&snapshot, &self.sek, &self.channel_id, &author)?,
+        };
+        let now = self.now_hint.max(
+            super::super::retention_clock::read_snapshot(&snapshot, &self.sek, &self.channel_id)?
+                .observed_ms,
+        );
+        let cached =
+            |record: private_index::AuthorRecord| -> Result<Option<session_gap::AuthorPoint>> {
+                let at = Coordinate {
+                    epoch: record.position.epoch,
+                    generation: record.position.generation,
+                    iteration: record.position.iteration,
+                };
+                if at < floor || at.epoch != self.epoch {
+                    return Ok(None);
+                }
+                let saved =
+                    self.private_at_in(&snapshot, record.id)?
+                        .ok_or(Error::MalformedAtRest(
+                            "private Session recovery anchor missing",
+                        ))?;
+                if saved.record.hash() != record.hash {
+                    return Err(Error::MalformedAtRest(
+                        "private Session recovery anchor binding",
+                    ));
+                }
+                if saved.row.is_some()
+                    && !expired(
+                        &saved,
+                        now,
+                        self.expiry(),
+                        &entry_store::fence_snapshot(&snapshot, &self.sek, &self.channel_id),
+                    )?
+                    && self.scoped_record_permission(store, author, peer, &saved.record)?
+                        != crate::node::channel::private_policy::Permission::Refused
+                {
+                    Ok(Some(session_gap::AuthorPoint {
+                        at,
+                        hash: record.hash,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            };
+        let (mut point, search_before) = match found {
+            private_index::AuthorIndex::Unready => {
+                return Err(Error::StreamRefused(
+                    "private Session author index preparing",
+                ))
+            }
+            private_index::AuthorIndex::Ready(Some(record)) => {
+                (cached(record)?, Some(record.position))
+            }
+            private_index::AuthorIndex::Ready(None) => (None, position),
+        };
+        if point.is_none() {
+            if let Some(hint) = cached_hint.filter(|hint| before.is_some_and(|at| *hint <= at)) {
+                let at = private_index::AuthorPosition {
+                    epoch: hint.epoch,
+                    generation: hint.generation,
+                    iteration: hint.iteration,
+                };
+                match private_index::author_exact(
+                    &snapshot,
+                    &self.sek,
+                    &self.channel_id,
+                    &author,
+                    at,
+                )? {
+                    private_index::AuthorIndex::Unready => {
+                        return Err(Error::StreamRefused(
+                            "private Session author index preparing",
+                        ))
+                    }
+                    private_index::AuthorIndex::Ready(Some(record)) => point = cached(record)?,
+                    private_index::AuthorIndex::Ready(None) => {}
+                }
+            }
+        }
+        if point.is_none() {
+            if let Some(at) = search_before {
+                match private_index::author_records(
+                    &snapshot,
+                    &self.sek,
+                    &self.channel_id,
+                    &author,
+                    private_index::AuthorPage::Before(at),
+                    32,
+                )? {
+                    private_index::AuthorIndex::Unready => {
+                        return Err(Error::StreamRefused(
+                            "private Session author index preparing",
+                        ))
+                    }
+                    private_index::AuthorIndex::Ready(records) => {
+                        for record in records {
+                            if let Some(found) = cached(record)? {
+                                point = Some(found);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let lower = point.map_or(
+            session_gap::AuthorLower::GrantFloor { at: floor },
+            |point| session_gap::AuthorLower::Cached { point },
+        );
+        Ok(session_gap::AuthorBasis {
+            author,
+            epoch: self.epoch,
+            author_membership: state.control.author_membership,
+            reader_membership: self
+                .scoped_membership(self.me())
+                .ok_or(Error::StreamRefused(
+                    "private Session recovery authority unavailable",
+                ))?,
+            grant,
+            lower,
+        })
+    }
+
+    #[cfg(not(feature = "authority-candidate"))]
+    pub(crate) fn prepare_pending_author_debt(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        peer: Digest32,
+        work: AuthorDebtWork,
+    ) -> Result<Box<PendingUpgrade>> {
+        let debt = match work {
+            AuthorDebtWork::Register(debt)
+            | AuthorDebtWork::Advance { debt, .. }
+            | AuthorDebtWork::Split { debt, .. }
+            | AuthorDebtWork::Probe { debt, .. } => debt,
+        };
+        let policy = self
+            .scoped_policy(store, debt.author)?
+            .ok_or(Error::StreamRefused(
+                "private Session recovery authority unavailable",
+            ))?;
+        if self.epoch != debt.epoch
+            || self.scoped_membership(debt.author) != Some(debt.author_membership)
+            || self.scoped_membership(self.me()) != Some(debt.reader_membership)
+            || !self.scoped_holders_current(store, &policy.control, peer, self.me())?
+            || !matches!(&policy.control.body, crate::node::channel::private_policy::Body::State { holders, .. }
+                if holders.get(&self.me()) == Some(&debt.grant))
+        {
+            return Err(Error::StreamRefused(
+                "private Session recovery authority unavailable",
+            ));
+        }
+        self.prepare_private_component(
+            store,
+            owner,
+            crate::time::Ms(self.now_hint),
+            false,
+            Work::AuthorDebt { work, policy },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Bind the selected author, recipient, cursor and policy.
+    pub(crate) fn prepare_pending_delivery_retire(
+        &mut self,
+        store: &Arc<Store>,
+        owner: Arc<()>,
+        author: Digest32,
+        recipient: Digest32,
+        after: Option<u64>,
+        expected_stamp: crate::node::channel::private_policy::PolicyStamp,
+        expected_hash: Digest32,
+    ) -> Result<Box<PendingUpgrade>> {
+        let state = self
+            .scoped_policy(store, author)?
+            .ok_or(Error::StreamRefused(
+                "private delivery cleanup policy unavailable",
+            ))?;
+        if state.stamp != expected_stamp
+            || state.control.hash() != expected_hash
+            || !self.scoped_holders_current(store, &state.control, self.me(), recipient)?
+        {
+            return Err(Error::StreamRefused(
+                "private delivery cleanup policy changed",
+            ));
+        }
+        self.prepare_private_component(
+            store,
+            owner,
+            crate::time::Ms(self.now_hint),
+            false,
+            Work::DeliveryRetire {
+                author,
+                after,
+                state,
+            },
+        )
+    }
+
     fn prepare_private_component(
         &mut self,
         store: &Arc<Store>,
@@ -430,11 +862,21 @@ impl ChannelState {
                 | Work::PrivateControl { .. }
                 | Work::Check { .. }
                 | Work::ScopedServe(_)
+                | Work::DeliveryRetire { .. }
                 | Work::Admit(_)
                 | Work::Legacy
                 | Work::Replay
                 | Work::AuthorGap { .. }
-        ) {
+        ) || {
+            #[cfg(not(feature = "authority-candidate"))]
+            {
+                matches!(&work, Work::AuthorDebt { .. })
+            }
+            #[cfg(feature = "authority-candidate")]
+            {
+                false
+            }
+        } {
             let snapshot = store.snapshot()?;
             let view =
                 governance::View::pinned(&snapshot, &self.sek, &self.channel_id, root, now.get())?;
@@ -507,9 +949,19 @@ impl ChannelState {
                         replay: Ok(false) | Err(_)
                     }
                     | Work::ScopedServe(_)
+                    | Work::DeliveryRetire { .. }
                     | Work::Admit(_)
                     | Work::AuthorGap { .. }
-            ) {
+            ) || {
+                #[cfg(not(feature = "authority-candidate"))]
+                {
+                    matches!(&work, Work::AuthorDebt { .. })
+                }
+                #[cfg(feature = "authority-candidate")]
+                {
+                    false
+                }
+            } {
                 None
             } else {
                 Some(self.drive.to_state())
@@ -700,17 +1152,19 @@ impl PendingUpgrade {
         check: impl Fn(&crate::node::store::Batch<'_>) -> Result<()>,
     ) -> CompletedUpgrade {
         let sek = self.sek.clone();
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sek.with(|sek| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sek.with(|sek| {
                 if let Some(input) = self.drive_input.take() {
                     self.drive = DriveState::from_state(&input)?;
                 }
                 let work = std::mem::replace(&mut self.work, Work::Controls);
                 let mut author_gap = None;
+                #[cfg(not(feature = "authority-candidate"))]
+                let mut debt_refused = false;
                 let mut cached = None;
                 let mut checked_record = false;
                 let mut scoped_page = None;
+                let mut delivery_originals = None;
                 let mut admitted = None;
                 let advance = match work {
                     Work::Restore => self.restore(store, sek)?,
@@ -947,8 +1401,10 @@ impl PendingUpgrade {
                             .authors
                             .get(&author)
                             .is_some_and(|key| record.verify(&self.room, key).is_ok());
-                        if verified && record.message.header.iteration
-                            >= crate::group::state::ROTATE_AFTER_MESSAGES {
+                        if verified
+                            && record.message.header.iteration
+                                >= crate::group::state::ROTATE_AFTER_MESSAGES
+                        {
                             self.invalid.push((
                                 record.hash(),
                                 "private drive iteration exceeds rotation bound".into(),
@@ -1013,6 +1469,106 @@ impl PendingUpgrade {
                         scoped_page = Some(self.serve_scoped(store, sek, serving)?);
                         SessionAdvance::Waiting
                     }
+                    #[cfg(not(feature = "authority-candidate"))]
+                    Work::AuthorDebt { work, policy } => {
+                        let debt = match work {
+                            AuthorDebtWork::Register(debt)
+                            | AuthorDebtWork::Advance { debt, .. }
+                            | AuthorDebtWork::Split { debt, .. }
+                            | AuthorDebtWork::Probe { debt, .. } => debt,
+                        };
+                        let mut batch = store.batch()?;
+                        batch.ruled();
+                        check(&batch)?;
+                        governance::check_removal_generation_in(
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.removal_generation,
+                        )?;
+                        let current = super::super::session_projection::private_controls::read_in(
+                            &batch,
+                            sek,
+                            &self.room,
+                            super::super::session_projection::private_controls::Slot::Current {
+                                author: debt.author,
+                                recipient: self.me,
+                            },
+                        )?
+                        .ok_or(Error::StreamRefused(
+                            "private Session recovery authority unavailable",
+                        ))?;
+                        if current.stamp != policy.stamp
+                            || current.control.hash() != policy.control.hash()
+                        {
+                            return Err(Error::StreamRefused(
+                                "private Session recovery authority unavailable",
+                            ));
+                        }
+                        let changed = match work {
+                            AuthorDebtWork::Register(debt) => {
+                                let (changed, refused) = session_gap::register_author_debt(
+                                    &mut batch, sek, &self.room, debt,
+                                )?;
+                                debt_refused = refused;
+                                changed
+                            }
+                            AuthorDebtWork::Advance {
+                                revision,
+                                debt,
+                                upper,
+                            } => session_gap::advance_author_debt(
+                                &mut batch, sek, &self.room, revision, debt, upper,
+                            )?,
+                            AuthorDebtWork::Split { revision, debt, at } => {
+                                session_gap::split_author_debt(
+                                    &mut batch, sek, &self.room, revision, debt, at,
+                                )?
+                            }
+                            AuthorDebtWork::Probe {
+                                revision,
+                                debt,
+                                point,
+                            } => session_gap::probe_author_debt(
+                                &mut batch, sek, &self.room, revision, debt, point,
+                            )?,
+                        };
+                        if changed {
+                            check(&batch)?;
+                            self.receive_persisting = true;
+                            batch.commit()?;
+                            self.receive_persisting = false;
+                        }
+                        SessionAdvance::Waiting
+                    }
+                    Work::DeliveryRetire {
+                        author,
+                        after,
+                        state,
+                    } => {
+                        delivery_originals = Some(
+                            crate::node::channel::private_policy::exchange::retire_deliveries(
+                                store,
+                                sek,
+                                self.room,
+                                self.epoch,
+                                author,
+                                self.me,
+                                after,
+                                &state,
+                                |batch| {
+                                    check(batch)?;
+                                    governance::check_removal_generation_in(
+                                        batch,
+                                        sek,
+                                        &self.room,
+                                        self.removal_generation,
+                                    )
+                                },
+                            )?,
+                        );
+                        SessionAdvance::Waiting
+                    }
                     Work::Admit(admission) => {
                         admitted = Some(self.admit(store, sek, &admission)?);
                         SessionAdvance::Waiting
@@ -1029,36 +1585,57 @@ impl PendingUpgrade {
                         batch.derived();
                         check(&batch)?;
                         governance::check_removal_generation_in(
-                            &batch, sek, &self.room, self.removal_generation,
+                            &batch,
+                            sek,
+                            &self.room,
+                            self.removal_generation,
                         )?;
-                        if self.removed.contains(&author) || self.removed.contains(&self.me)
+                        if self.removed.contains(&author)
+                            || self.removed.contains(&self.me)
                             || batch.get_meta_prefix::<{ crate::atrest::sek::NONCE_LEN }>(
                                 crate::node::trust::TRUST_META_KEY,
                             )? != authority
-                            || self.index.view(Transaction::Batch(&batch), sek, &self.room)?
-                                .sparse_history_instance() != instance
+                            || self
+                                .index
+                                .view(Transaction::Batch(&batch), sek, &self.room)?
+                                .sparse_history_instance()
+                                != instance
                         {
                             return Err(Error::StreamRefused(TRUST_CHANGED));
                         }
                         let changed = if let Some(reason) = finish {
                             session_gap::finish_author_recovery_in(
-                                &mut batch, sek, &self.room,
+                                &mut batch,
+                                sek,
+                                &self.room,
                                 session_gap::GapRequest {
-                                    selector, generation: expected_generation, complete: false,
+                                    selector,
+                                    generation: expected_generation,
+                                    complete: false,
                                 },
-                                author, instance, &reason,
+                                author,
+                                instance,
+                                &reason,
                             )?
                         } else {
                             author_gap = Some(session_gap::begin_author_recovery_in(
-                                &mut batch, sek, &self.room, selector, expected_generation,
-                                author, instance,
+                                &mut batch,
+                                sek,
+                                &self.room,
+                                selector,
+                                expected_generation,
+                                author,
+                                instance,
                             )?);
                             true
                         };
                         if changed {
                             check(&batch)?;
                             governance::check_removal_generation_in(
-                                &batch, sek, &self.room, self.removal_generation,
+                                &batch,
+                                sek,
+                                &self.room,
+                                self.removal_generation,
                             )?;
                             self.receive_persisting = true;
                             batch.commit()?;
@@ -1076,17 +1653,20 @@ impl PendingUpgrade {
                     checked_record,
                     cached,
                     author_gap,
+                    #[cfg(not(feature = "authority-candidate"))]
+                    debt_refused,
                     scoped_page,
+                    delivery_originals,
                     admitted,
                     controls_ready: self.controls_ready,
                     session_rendered: self.news.len(),
                 })
             })
-            }))
-            .unwrap_or_else(|_| {
-                self.receive_persisting = true;
-                Err(Error::Profile("private upgrade worker stopped"))
-            });
+        }))
+        .unwrap_or_else(|_| {
+            self.receive_persisting = true;
+            Err(Error::Profile("private upgrade worker stopped"))
+        });
         CompletedUpgrade {
             pending: self,
             result,
