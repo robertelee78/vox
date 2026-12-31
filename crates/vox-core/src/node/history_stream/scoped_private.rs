@@ -70,7 +70,9 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
     #[cfg(not(feature = "authority-candidate"))]
     let mut debt_choice = None;
     #[cfg(not(feature = "authority-candidate"))]
-    let mut debt_waiting: Vec<(crate::node::channel::session_gap::AuthorDebt, bool)> = Vec::new();
+    let mut debt_waiting: Vec<DebtWaiting> = Vec::new();
+    #[cfg(not(feature = "authority-candidate"))]
+    let mut last_debt_retry: Option<std::time::Instant> = None;
     #[cfg(not(feature = "authority-candidate"))]
     let mut debt_scan_tick = None;
     #[cfg(not(feature = "authority-candidate"))]
@@ -119,15 +121,23 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
         }
         #[cfg(not(feature = "authority-candidate"))]
         if !asking.debt_key_news.is_empty() {
-            debt_waiting.retain(|(debt, _)| {
-                !asking.debt_key_news.iter().any(|(author, generation)| {
-                    *author == debt.author
-                        && *generation >= debt.lower.at().generation
-                        && *generation <= debt.upper.at.generation
-                })
+            debt_waiting.retain(|waiting| {
+                matches!(waiting.state, DebtWait::PeerRefused { .. })
+                    || !asking.debt_key_news.iter().any(|(author, generation)| {
+                        *author == waiting.debt.author
+                            && *generation >= waiting.debt.lower.at().generation
+                            && *generation <= waiting.debt.upper.at.generation
+                    })
             });
             asking.debt_key_news.clear();
             debt_scan_tick = None;
+            debt_dirty = true;
+        }
+        #[cfg(not(feature = "authority-candidate"))]
+        if debt_waiting
+            .iter()
+            .any(|waiting| waiting.retry_ready(last_debt_retry))
+        {
             debt_dirty = true;
         }
         #[cfg(not(feature = "authority-candidate"))]
@@ -137,15 +147,21 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
                 match private_exchange::author_debts(&c.serving, c.room, c.epoch, c.peer).await {
                     Ok(Some((revision, mut debts))) => {
                         debt_dirty = false;
-                        debt_waiting.retain(|(old, discovering)| {
+                        debt_waiting.retain(|waiting| {
                             debts.iter().any(|debt| {
-                                same_debt(*old, *debt)
-                                    || (!*discovering && blocked_union(*old, *debt))
+                                same_debt(waiting.debt, *debt)
+                                    || (matches!(waiting.state, DebtWait::CoverageParked)
+                                        && blocked_union(waiting.debt, *debt))
                             })
                         });
                         debts.retain(|debt| {
-                            !debt_waiting.iter().any(|(old, discovering)| {
-                                !*discovering && blocked_union(*old, *debt)
+                            !debt_waiting.iter().any(|waiting| match waiting.state {
+                                DebtWait::Discover => false,
+                                DebtWait::CoverageParked => blocked_union(waiting.debt, *debt),
+                                DebtWait::PeerRefused { .. } => {
+                                    same_debt(waiting.debt, *debt)
+                                        && !waiting.retry_ready(last_debt_retry)
+                                }
                             })
                         });
                         debts.sort_unstable_by_key(|debt| (debt.author, debt.upper.at));
@@ -272,22 +288,84 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
                     };
                     if let Some(job) = job {
                         debt_choice = None;
-                        let discovering = debt_waiting
+                        let waiting = debt_waiting
                             .iter()
-                            .any(|(old, discovery)| same_debt(*old, debt) && *discovery);
-                        match asking.debt_turn(c, revision, debt, job, discovering).await {
+                            .position(|waiting| same_debt(waiting.debt, debt))
+                            .map(|index| debt_waiting.remove(index));
+                        let (discovering, mut offer_retry, mut refresh_offer) = match waiting {
+                            Some(DebtWaiting {
+                                state: DebtWait::Discover,
+                                ..
+                            }) => (true, OfferRetry::default(), false),
+                            Some(DebtWaiting {
+                                state:
+                                    DebtWait::PeerRefused {
+                                        discovering,
+                                        offer_retry,
+                                        refresh_offer,
+                                        ..
+                                    },
+                                ..
+                            }) => {
+                                last_debt_retry = Some(std::time::Instant::now());
+                                (discovering, offer_retry, refresh_offer)
+                            }
+                            _ => (false, OfferRetry::default(), false),
+                        };
+                        match asking
+                            .debt_turn(
+                                c,
+                                revision,
+                                debt,
+                                job,
+                                discovering,
+                                &mut offer_retry,
+                                &mut refresh_offer,
+                            )
+                            .await
+                        {
                             Ok(DebtTurn::Progress) => {
-                                debt_waiting.retain(|(old, _)| !same_debt(*old, debt));
+                                debt_waiting.retain(|waiting| !same_debt(waiting.debt, debt));
                                 debt_scan_tick = None;
                                 debt_dirty = true;
                             }
                             Ok(DebtTurn::Discover) => {
-                                debt_waiting.retain(|(old, _)| !same_debt(*old, debt));
-                                debt_waiting.push((debt, true));
+                                debt_waiting.retain(|waiting| !same_debt(waiting.debt, debt));
+                                debt_waiting.push(DebtWaiting {
+                                    debt,
+                                    state: DebtWait::Discover,
+                                });
                                 debt_scan_tick = None;
                                 debt_dirty = true;
                             }
-                            Ok(DebtTurn::Deferred) => debt_waiting.push((debt, false)),
+                            Ok(DebtTurn::Deferred) => debt_waiting.push(DebtWaiting {
+                                debt,
+                                state: DebtWait::CoverageParked,
+                            }),
+                            Ok(DebtTurn::PeerRefused {
+                                error,
+                                offered_to_author,
+                            }) => {
+                                refresh_offer = offer_retry.refused(&error, offered_to_author);
+                                debt_waiting.push(DebtWaiting {
+                                    debt,
+                                    state: DebtWait::PeerRefused {
+                                        discovering,
+                                        offer_retry,
+                                        refresh_offer,
+                                        refused_at: std::time::Instant::now(),
+                                    },
+                                });
+                                crate::node::status::SyncBook::with(
+                                    &c.book,
+                                    c.room,
+                                    c.peer,
+                                    |status| status.note_failure(error.to_string()),
+                                );
+                                // Other debts remain eligible while this one waits for its retry.
+                                debt_scan_tick = None;
+                                debt_dirty = true;
+                            }
                             Err(crate::error::Error::StreamRefused(
                                 "private Session recovery debt changed",
                             )) => {
@@ -295,7 +373,10 @@ pub(super) async fn run(c: &Connection, mut support: tokio::sync::watch::Receive
                                 debt_dirty = true;
                             }
                             Err(error) => {
-                                debt_waiting.push((debt, false));
+                                debt_waiting.push(DebtWaiting {
+                                    debt,
+                                    state: DebtWait::CoverageParked,
+                                });
                                 if matches!(
                                     &error,
                                     crate::error::Error::StreamRefused(
@@ -443,10 +524,64 @@ struct Work {
     refresh_offer: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct OfferRetry {
     refusals: u8,
     refreshed: bool,
+}
+
+impl OfferRetry {
+    fn refreshed(&mut self) {
+        self.refusals = 0;
+        self.refreshed = true;
+    }
+
+    fn refused(&mut self, error: &crate::error::Error, offered_to_author: bool) -> bool {
+        if matches!(
+            error,
+            crate::error::Error::PeerRefused(crate::wire::WireError::AuthenticatorInvalid)
+        ) && offered_to_author
+        {
+            self.refusals = self.refusals.saturating_add(1).min(2);
+            self.refusals >= 2 && !self.refreshed
+        } else {
+            self.refusals = 0;
+            false
+        }
+    }
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+struct DebtWaiting {
+    debt: crate::node::channel::session_gap::AuthorDebt,
+    state: DebtWait,
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+#[derive(Clone, Copy)]
+enum DebtWait {
+    Discover,
+    CoverageParked,
+    PeerRefused {
+        discovering: bool,
+        offer_retry: OfferRetry,
+        refresh_offer: bool,
+        refused_at: std::time::Instant,
+    },
+}
+
+#[cfg(not(feature = "authority-candidate"))]
+impl DebtWaiting {
+    fn retry_ready(&self, last_retry: Option<std::time::Instant>) -> bool {
+        match self.state {
+            DebtWait::PeerRefused { refused_at, .. } => {
+                const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+                refused_at.elapsed() >= INTERVAL
+                    && last_retry.is_none_or(|at| at.elapsed() >= INTERVAL)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -475,6 +610,10 @@ enum DebtTurn {
     Progress,
     Discover,
     Deferred,
+    PeerRefused {
+        error: crate::error::Error,
+        offered_to_author: bool,
+    },
 }
 
 #[cfg(not(feature = "authority-candidate"))]
@@ -693,32 +832,30 @@ impl Asking {
             }
         };
         if work.refresh_offer {
-            self.offer_retries.insert(
-                author,
-                OfferRetry {
-                    refusals: 0,
-                    refreshed: true,
-                },
-            );
+            self.offer_retries.entry(author).or_default().refreshed();
             work.refresh_offer = false;
         }
         let wire = match scoped::pull(&c.conn, &prepared.ask, &c.store, prepared.authority).await {
             Ok(wire) => wire,
             Err(error) => {
+                let offered_to_author = author == c.peer
+                    && prepared.ask.offer.is_some()
+                    && prepared.ask.unopenable.is_none();
                 if matches!(
                     &error,
                     crate::error::Error::PeerRefused(crate::wire::WireError::AuthenticatorInvalid)
-                ) && author == c.peer
-                    && prepared.ask.offer.is_some()
-                    && prepared.ask.unopenable.is_none()
+                ) && offered_to_author
                 {
-                    let retry = self.offer_retries.entry(author).or_default();
-                    retry.refusals = retry.refusals.saturating_add(1).min(2);
-                    if retry.refusals >= 2 && !retry.refreshed {
+                    if self
+                        .offer_retries
+                        .entry(author)
+                        .or_default()
+                        .refused(&error, true)
+                    {
                         work.refresh_offer = true;
                     }
                 } else if let Some(retry) = self.offer_retries.get_mut(&author) {
-                    retry.refusals = 0;
+                    retry.refused(&error, offered_to_author);
                 }
                 self.work = Some(work);
                 self.deferred_tick = Some(tick);
@@ -897,6 +1034,7 @@ impl Asking {
     }
 
     #[cfg(not(feature = "authority-candidate"))]
+    #[allow(clippy::too_many_arguments)] // The owned quantum carries its exact debt and retry state.
     async fn debt_turn(
         &mut self,
         c: &Connection,
@@ -904,6 +1042,8 @@ impl Asking {
         debt: crate::node::channel::session_gap::AuthorDebt,
         job: crate::node::history_budget::Job,
         discovering: bool,
+        offer_retry: &mut OfferRetry,
+        refresh_offer: &mut bool,
     ) -> Result<DebtTurn> {
         use crate::node::channel::pending_upgrade::AuthorDebtWork;
         use crate::node::channel::session_gap::AuthorLower;
@@ -966,12 +1106,25 @@ impl Asking {
             selection,
             Vec::new(),
             None,
-            false,
+            *refresh_offer,
         )
         .await?;
+        if *refresh_offer {
+            offer_retry.refreshed();
+            *refresh_offer = false;
+        }
+        let offered_to_author = debt.author == c.peer
+            && prepared.ask.offer.is_some()
+            && prepared.ask.unopenable.is_none();
         let wire = tokio::select! {
             () = c.fence.retired() => return Ok(DebtTurn::Deferred),
-            result = scoped::pull(&c.conn, &prepared.ask, &c.store, prepared.authority) => result?,
+            result = scoped::pull(&c.conn, &prepared.ask, &c.store, prepared.authority) => match result {
+                Ok(wire) => wire,
+                Err(error @ crate::error::Error::PeerRefused(_)) => {
+                    return Ok(DebtTurn::PeerRefused { error, offered_to_author });
+                }
+                Err(error) => return Err(error),
+            },
         };
         let result = private_exchange::receive_author_debt_page(
             &c.serving,
