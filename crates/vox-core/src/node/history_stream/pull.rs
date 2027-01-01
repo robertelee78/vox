@@ -5997,13 +5997,23 @@ fn controls_first(
         // A body offer already names a validated position. Requiring it again in
         // the short proof list strands the oldest controls of a sparse author.
         let controls = row.control_positions();
-        let mut eligible = controls.iter().enumerate().filter_map(|(i, &seq)| {
-            if seq > size || cut.is_some_and(|cut| seq <= cut) || owed.from(seq) != seq {
-                return None;
-            }
-            let (_, end) = run_of(&held.bodies, seq)?;
-            Some((i, seq, end))
-        });
+        // Controls ascend. Below the first owed position from the lowest control an adopted
+        // cut allows, every position is cut, walked, ready, in admission or waiting: none can
+        // be asked. A long-held author's walked controls are skipped by one search, not
+        // enumerated again on every plan.
+        let &lowest = controls.first()?;
+        let from = owed.from(cut.map_or(lowest, |cut| lowest.max(cut.saturating_add(1))));
+        let start = controls.partition_point(|&seq| seq < from);
+        let mut eligible = controls[start..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &seq)| {
+                if seq > size || owed.from(seq) != seq {
+                    return None;
+                }
+                let (_, end) = run_of(&held.bodies, seq)?;
+                Some((i, seq, end))
+            });
         let first = eligible.next()?;
         let (i, lo, end) = std::iter::once(first)
             .chain(eligible)
@@ -6019,7 +6029,7 @@ fn controls_first(
             limit = limit.min(runs.present_from(lo).saturating_sub(1));
         }
         let mut hi = lo;
-        for &next in &controls[i + 1..] {
+        for &next in &controls[start + i + 1..] {
             if next > limit || next != hi + 1 {
                 break;
             }
