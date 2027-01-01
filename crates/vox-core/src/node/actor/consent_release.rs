@@ -13,6 +13,10 @@ pub(super) use rekeys::RekeyAfter;
 type Cursor = Arc<std::sync::Mutex<Owed>>;
 type Reply = Option<oneshot::Sender<Outcome>>;
 
+/// What ends a person's consent pass whose key could not start: the trust is saved, and the node's
+/// own passes send the key ([`crate::node::api::Outcome::TrustedKeyPending`]).
+pub(super) const KEY_DELIVERY_PENDING: &str = "the key it is owed is not published yet";
+
 enum PrepareFailure {
     Fault(Fault),
     Refreshing(Error),
@@ -33,6 +37,9 @@ struct Owed {
     lifetime: Option<Arc<Lifetime>>,
     guard: Option<computer::ComputerPolicyGuard>,
     terminal: Option<oneshot::Sender<crate::error::Result<()>>>,
+    /// The key a person asked for could not start in a room it is owed in. The trust is saved,
+    /// and the node's own passes send the key.
+    pending: bool,
     stopped: bool,
     wake: Arc<tokio::sync::Notify>,
 }
@@ -326,6 +333,7 @@ impl Node {
             lifetime,
             guard,
             terminal,
+            pending: false,
             stopped: false,
             wake: Arc::clone(&self.post_save_wake),
         }));
@@ -396,6 +404,24 @@ impl Node {
                             );
                             return;
                         }
+                        // The key the person asked for could not start here. The trust is saved
+                        // and the key stays owed to the node's own passes: the other rooms and
+                        // keys are still tried, and the reply says the key is pending.
+                        if asked
+                            && managed
+                            && matches!(
+                                fault,
+                                Fault::Unreachable
+                                    | Fault::DeliveryBusy
+                                    | Fault::RoomNotSynced
+                                    | Fault::OwnHistoryBehind
+                            )
+                        {
+                            cursor
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .pending = true;
+                        }
                         if asked && matches!(fault, Fault::Unreachable) {
                             cursor
                                 .lock()
@@ -416,12 +442,31 @@ impl Node {
                     .map(|room| (room, owed.trusted.clone(), owed.asked_for))
             };
             let Some((room, trusted, asked_for)) = next else {
-                self.finish_owned_consent_cursor(&cursor, Ok(()));
+                let pending = cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending;
+                self.finish_owned_consent_cursor(
+                    &cursor,
+                    if pending {
+                        Err(Error::Profile(KEY_DELIVERY_PENDING))
+                    } else {
+                        Ok(())
+                    },
+                );
                 return;
             };
             let Some(instance) = self.channels.get(&room).cloned() else {
                 continue;
             };
+            let person = cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .terminal
+                .is_some();
+            // The key the person asked for, when this room's selection left it unstarted: waiting
+            // for the room's governance, or for a state the node's own passes see change.
+            let (mut asked_refresh, mut asked_waits) = (None, false);
             let targets = {
                 let channel = instance.lock().await;
                 let Some(profile) = self.profile.as_ref() else {
@@ -442,6 +487,10 @@ impl Node {
                                 net.manager().note(target, format!("your key for it in room {} waits: {why}; it is sent once that changes",
                                     crate::node::network::short_id(room)));
                             }
+                            // A member of a room this node is still syncing is owed its key here
+                            // once that ends.
+                            asked_waits =
+                                person && !channel.is_settled() && channel.is_author(&target);
                         }
                         targets
                     }
@@ -455,10 +504,29 @@ impl Node {
                                 ),
                             );
                         }
-                        continue;
+                        let waits_for_governance =
+                            person && ChannelState::governance_refreshing(&error);
+                        if !waits_for_governance {
+                            continue;
+                        }
+                        asked_refresh = asked_for.filter(|target| channel.is_author(target));
+                        BTreeSet::new()
                     }
                 }
             };
+            // A person's pass waits for the room's governance, which then takes that key up
+            // again; this is done with the room's lock let go.
+            if let Some(target) = asked_refresh {
+                self.refresh_consent_selection(room, target, true, cursor)
+                    .await;
+                return;
+            }
+            if asked_waits {
+                cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending = true;
+            }
             let mut owed = cursor
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -611,6 +679,15 @@ impl Node {
                 .map_err(|error| fault_of(&error))?
             {
                 return Err(Fault::NotAdmitted.into());
+            }
+            // A key the member already holds here is not sent again: a pass taken up once the
+            // room's governance was ready finds it consented meanwhile.
+            if !channel
+                .owed_consents(profile.store(), &BTreeSet::from([target]))
+                .map_err(PrepareFailure::Refreshing)?
+                .contains(&target)
+            {
+                return Ok(false);
             }
         }
         // A member that came back takes room keys only by return-bound log package (R4): its
@@ -948,10 +1025,13 @@ impl Node {
         }
         if let Some(cursor) = continuation.cursor {
             if continuation.asked {
-                cursor
+                // The key the person asked for could not be sealed to the member just now: it is
+                // not published, and the reply says so.
+                let mut owed = cursor
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .asked_for = None;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                owed.pending = true;
+                owed.asked_for = None;
             }
             self.advance_owned_owed_consents(cursor).await;
         }
