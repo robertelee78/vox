@@ -613,16 +613,6 @@ impl ChannelState {
         row.floor = state.floor;
         #[cfg(feature = "authority-candidate")]
         {
-            // FP-5 body scheduling is independent of cut readiness and which peer carries
-            // evidence. Root production and this node's own recovery retain the full walk.
-            row.current_body_floor = if author != self.me()
-                && self.me() != self.genesis.creator_pubkey().fingerprint()
-            {
-                size.saturating_sub(crate::log::history::MAX_PAGE_ENTRIES as u64 - 1)
-                    .max(1)
-            } else {
-                0
-            };
             (row.adopted_through, row.current_package) =
                 read.current_window(&author, &mut row.session_sources)?;
             row.parked_before = read.parked_before(&author)?;
@@ -661,6 +651,27 @@ impl ChannelState {
                     row.position(self, read, &author, seq, true)?;
                 }
             }
+        }
+        // After the whole walk is read, on the first build too: the boundary is taken from it.
+        #[cfg(feature = "authority-candidate")]
+        {
+            // FP-5 body scheduling is independent of cut readiness and which peer carries
+            // evidence. Root production and this node's own recovery retain the full walk.
+            row.current_body_floor = if author != self.me()
+                && self.me() != self.genesis.creator_pubkey().fingerprint()
+            {
+                // Every position from the floor up that the walk has not completed is owed until
+                // walked (ADR-052 RG-6), so the window starts at the first of them, and a head
+                // that moves more than a page past a reader, while it was away or in one commit,
+                // leaves no gap behind it. A reader that holds nothing above its floor starts at
+                // the floor, the lowest of the newest page's positions when it joined. An adopted
+                // cut raises the floor past what it parks (`retained_floor`).
+                size.saturating_sub(crate::log::history::MAX_PAGE_ENTRIES as u64 - 1)
+                    .max(1)
+                    .min(row.walked.absent_from(row.floor.max(1)))
+            } else {
+                0
+            };
         }
         // Late holders also serve verified control coverage to newer members.
         // Keep it current even after the first position is admitted.

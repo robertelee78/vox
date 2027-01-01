@@ -427,9 +427,14 @@ impl Node {
                         // publication ("room publication is busy") changed nothing of that, and
                         // the owed key goes out with the node's later delivery passes. The
                         // request succeeded; the pending delivery is said as a note.
-                        let _ = reply.send(match fault_of(&error) {
-                            Fault::RoomChangePending => Outcome::TrustedKeyPending,
-                            fault => Outcome::Failed(fault),
+                        let _ = reply.send(match &error {
+                            Error::Profile(super::consent_release::KEY_DELIVERY_PENDING) => {
+                                Outcome::TrustedKeyPending
+                            }
+                            error => match fault_of(error) {
+                                Fault::RoomChangePending => Outcome::TrustedKeyPending,
+                                fault => Outcome::Failed(fault),
+                            },
                         });
                         return;
                     }
