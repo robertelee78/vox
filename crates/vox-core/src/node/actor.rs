@@ -16607,6 +16607,18 @@ impl Node {
         let mut pairs: std::collections::BTreeSet<(Digest32, Digest32)> =
             std::collections::BTreeSet::new();
         for room in std::mem::take(&mut self.discover_rooms) {
+            // Reconnect work visits ports, so seed current members before they connect.
+            // Otherwise two settled members that restart both wait for the other to dial.
+            if let Some(snapshot) = self
+                .serving
+                .room(&room)
+                .and_then(|open| open.snapshot.upgrade())
+                .and_then(|cell| cell.current())
+            {
+                for peer in snapshot.members().filter(|peer| *peer != snapshot.me()) {
+                    pairs.insert((room, peer));
+                }
+            }
             for peer in &peers {
                 pairs.insert((room, *peer));
             }
