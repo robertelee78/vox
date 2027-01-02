@@ -256,7 +256,10 @@ impl VoxNode {
             );
             let _ = write!(summary, "\nNode uptime: {} s", report.now.saturating_sub(report.started) / 1000);
             #[cfg(feature = "authority-candidate")]
-            let _ = write!(summary, "\nRoom evidence: {}", room.fence_transfers);
+            {
+                summary.push_str("\nReceive diagnostics: 1");
+                let _ = write!(summary, "\nRoom evidence: {}", room.fence_transfers);
+            }
             if room.trust_applying {
                 summary.push_str("\nApplying trust changes");
             }

@@ -224,17 +224,33 @@ impl Admission {
         let sender = statement.sender;
         let room = self.room.blocking_lock();
         self.check(&room, manifest)?;
-        if room.history_instance(&self.store)? != instance
-            || fence::binding(&room, &self.store)? != binding
-            || room
-                .fence_manifest(&self.store, manifest.subject)?
-                .as_ref()
-                .map(Manifest::id)
-                != Some(manifest.id())
-            || !self.local.evidence.reads(&sender)
-            || !eligible(&room, &self.store, &sender)?
+        if room.history_instance(&self.store)? != instance {
+            return Err(Error::StreamRefused("proof adoption room instance changed"));
+        }
+        if fence::binding(&room, &self.store)? != binding {
+            return Err(Error::StreamRefused(
+                "proof adoption authorization binding changed",
+            ));
+        }
+        if room
+            .fence_manifest(&self.store, manifest.subject)?
+            .as_ref()
+            .map(Manifest::id)
+            != Some(manifest.id())
         {
-            return Err(refused());
+            return Err(Error::StreamRefused(
+                "proof adoption retained manifest changed",
+            ));
+        }
+        if !self.local.evidence.reads(&sender) {
+            return Err(Error::StreamRefused(
+                "proof adoption sender is not locally trusted",
+            ));
+        }
+        if !eligible(&room, &self.store, &sender)? {
+            return Err(Error::StreamRefused(
+                "proof adoption sender is not current or is frozen",
+            ));
         }
         let Some(head) = room.history_head(&self.store, &sender)? else {
             // No accepted head was already an ordinary-path exit, not an adoption request.
@@ -279,10 +295,10 @@ impl Admission {
             .map_err(|_| Error::AtRestLocked)?;
         let manifest = &evidence.manifest;
         let Subject::Sender { sender, recipient } = manifest.subject else {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         };
         if recipient != self.local.node || sender == recipient || manifest.owner != sender {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         }
         let (key, context, instance, binding, creator) = {
             let room = self.room.blocking_lock();
@@ -293,10 +309,11 @@ impl Admission {
                 .map(Manifest::id)
                 != Some(manifest.id())
             {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             (
-                room.history_author_key(&sender).ok_or_else(refused)?,
+                room.history_author_key(&sender)
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?,
                 room.join_context()?,
                 room.history_instance(&self.store)?,
                 fence::binding(&room, &self.store)?,
@@ -347,7 +364,7 @@ impl Admission {
                 || !self.local.evidence.reads(&sender)
                 || !eligible(&room, &self.store, &sender)?
             {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             let head = room.history_head(&self.store, &sender)?;
             let accepted = head.as_ref().map_or(0, |head| head.root.leaves);
@@ -394,7 +411,7 @@ impl Admission {
         let verified =
             original.verify_portable_authority_at(&chosen.authority, &endpoints, &branches)?;
         if verified.administrative_eligibility() != AdministrativeEligibility::NotExcluded {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         }
         verified.require_grant_incarnation()?;
         let mut controls = verified.verified_controls().to_vec();
@@ -533,7 +550,10 @@ impl Admission {
             } else {
                 (new, old, &left.artifact)
             };
-            let head = artifact.heads.get(&later.head.id()).ok_or_else(refused)?;
+            let head = artifact
+                .heads
+                .get(&later.head.id())
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             let receipts = if order == Ordering::Less {
                 &right.branches
             } else {
@@ -582,7 +602,7 @@ impl Admission {
                     .evidence
                     .heads
                     .get(&required.head.id())
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if !Self::has_branch(original.branches(), target, head)
                     && !self.both_accepted(target, head)?
                 {
@@ -599,7 +619,7 @@ impl Admission {
                     .artifact
                     .heads
                     .get(&target.head.id())
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if !Self::has_branch(&branches, required, head)
                     && !Self::has_branch(original.branches(), required, head)
                 {
@@ -624,7 +644,7 @@ impl Admission {
         let current = {
             let room = self.room.blocking_lock();
             if room.history_author_frozen(&boundary.head.binding.author) {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             room.history_head(&self.store, &boundary.head.binding.author)?
         };
@@ -662,7 +682,7 @@ impl Admission {
             let later = artifact
                 .heads
                 .get(&boundary.head.id())
-                .ok_or_else(refused)?;
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             if !Self::has_branch(receipts, &prefix, later) {
                 self.branch_with_sources(&prefix, later, Some(artifact))?;
             }
@@ -683,7 +703,12 @@ impl Admission {
         )>,
     > {
         use crate::log::history::SignedEntryKind;
-        let from = old.head.root.leaves.checked_add(1).ok_or_else(refused)?;
+        let from = old
+            .head
+            .root
+            .leaves
+            .checked_add(1)
+            .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
         let author = old.head.binding.author;
         let room = self.room.blocking_lock();
         let read = room.history_read(&self.store)?;
@@ -718,7 +743,7 @@ impl Admission {
                 use crate::governance::entry::{GovBody, GovEntry};
                 let original = read
                     .history_entry(&header.entry_hash())?
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 !matches!(
                     GovEntry::body_bound_to(&original)?,
                     GovBody::ConsentGrant(_) | GovBody::ConsentRevocation(_)
@@ -748,7 +773,9 @@ impl Admission {
                 },
                 kind,
             ));
-            next = seq.checked_add(1).ok_or_else(refused)?;
+            next = seq
+                .checked_add(1)
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
         }
         if current.root.controls.checked_sub(old.head.root.controls) != Some(controls.len() as u64)
         {
@@ -769,47 +796,72 @@ impl Admission {
 
     fn check(&self, room: &ChannelState, manifest: &Manifest) -> Result<()> {
         current(&self.local, &self.store)?;
-        if self.retired()
-            || self.id != manifest.room
-            || self.epoch != manifest.epoch
-            || room.channel_id() != self.id
-            || room.epoch() != self.epoch
-            || room.me() != self.local.node
-            || room.ended(self.now().get()).is_some()
-            || manifest.owner == room.me()
-            || !eligible(room, &self.store, &room.me())?
-            || !eligible(room, &self.store, &manifest.owner)?
-        {
-            return Err(refused());
+        if self.retired() {
+            return Err(Error::StreamRefused("proof verification lifetime retired"));
+        }
+        if self.id != manifest.room || room.channel_id() != self.id {
+            return Err(Error::StreamRefused(
+                "proof verification room does not match",
+            ));
+        }
+        if self.epoch != manifest.epoch || room.epoch() != self.epoch {
+            return Err(Error::StreamRefused(
+                "proof verification epoch does not match",
+            ));
+        }
+        if room.me() != self.local.node {
+            return Err(Error::StreamRefused(
+                "proof verification local identity changed",
+            ));
+        }
+        if room.ended(self.now().get()).is_some() {
+            return Err(Error::StreamRefused("proof verification room has ended"));
+        }
+        if manifest.owner == room.me() {
+            return Err(Error::StreamRefused(
+                "proof verification received its own authored proof",
+            ));
+        }
+        if !eligible(room, &self.store, &room.me())? {
+            return Err(Error::StreamRefused(
+                "proof verification local member is not current or is frozen",
+            ));
+        }
+        if !eligible(room, &self.store, &manifest.owner)? {
+            return Err(Error::StreamRefused(
+                "proof verification owner is not current or is frozen",
+            ));
         }
         if let Source::Transfer { peer, .. } = &self.source {
             if !eligible(room, &self.store, peer)? {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
         }
         let from_holder =
             matches!(&self.source, Source::Transfer { peer, .. } if *peer != manifest.owner);
         let recipient = match manifest.subject {
-            Subject::Authority(_) => return Err(refused()),
+            Subject::Authority(_) => {
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())))
+            }
             Subject::AuthorityFor { recipient, .. } => {
                 if recipient != room.me() && from_holder {
-                    return Err(refused());
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                 }
                 recipient
             }
             Subject::Sender { sender, recipient } => {
                 if recipient == room.me() {
                     if !self.local.evidence.reads(&sender) {
-                        return Err(refused());
+                        return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                     }
                 } else if from_holder || !room.is_admin(&self.store, &room.me(), self.now())? {
-                    return Err(refused());
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                 }
                 recipient
             }
         };
         if !eligible(room, &self.store, &recipient)? {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         }
         Ok(())
     }
@@ -865,7 +917,7 @@ impl Admission {
             self.check(&room, manifest)?;
             let key = room
                 .history_author_key(&manifest.owner)
-                .ok_or_else(refused)?;
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             (
                 room.history_instance(&self.store)?,
                 fence::binding(&room, &self.store)?,
@@ -878,7 +930,9 @@ impl Admission {
         let previous = prior.as_ref().map(Manifest::id);
         let compare = match &self.source {
             Source::Stored { id: held } if *held == id && previous == Some(id) => None,
-            Source::Stored { .. } => return Err(refused()),
+            Source::Stored { .. } => {
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())))
+            }
             Source::Transfer { .. } if previous == Some(id) => {
                 return Err(Error::Profile("room evidence already received"))
             }
@@ -886,7 +940,9 @@ impl Admission {
         };
         let mut equal_sender = false;
         let proof = match subject {
-            Subject::Authority(_) => return Err(refused()),
+            Subject::Authority(_) => {
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())))
+            }
             Subject::AuthorityFor { signer, recipient } => {
                 self.authority(&bytes, signer, recipient, compare)?
             }
@@ -898,12 +954,19 @@ impl Admission {
         let room = self.room.blocking_lock();
         self.check(&room, &manifest)?;
         let current = room.fence_summary(&self.store, subject)?;
-        if current.as_ref().map(|held| held.manifest.id()) != previous
-            || room.history_instance(&self.store)? != instance
-            || !proof.still_current(&room, &self.store, self.now())?
-        {
+        if current.as_ref().map(|held| held.manifest.id()) != previous {
             return Err(Error::Profile(
-                "room evidence inputs moved during verification",
+                "room evidence predecessor moved during verification",
+            ));
+        }
+        if room.history_instance(&self.store)? != instance {
+            return Err(Error::Profile(
+                "room evidence instance moved during verification",
+            ));
+        }
+        if !proof.still_current(&room, &self.store, self.now())? {
+            return Err(Error::Profile(
+                "room evidence authority or sender inputs moved during verification",
             ));
         }
         // A proven stale authority basis never replaces the retained Sender state.
@@ -922,7 +985,7 @@ impl Admission {
             .local
             .authority
             .try_acquire_publication()?
-            .ok_or_else(refused)?;
+            .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
         let guard = |batch: &crate::node::store::Batch<'_>| {
             if self.retired()
                 || !self.local.authority.current()
@@ -934,7 +997,7 @@ impl Admission {
                     self.epoch,
                 )? != binding
             {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             Ok(())
         };
@@ -950,7 +1013,7 @@ impl Admission {
     fn load(&self, subject: Subject) -> Result<Option<Evidence>> {
         let room = self.room.blocking_lock();
         if room.channel_id() != self.id || room.epoch() != self.epoch || self.retired() {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         }
         room.fence_load(&self.store, subject)
     }
@@ -982,24 +1045,31 @@ impl Admission {
                 None | Some(Membership::Removed(_))
             )
         {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         }
         if let Some(old_id) = prior {
-            let previous = self.load(subject)?.ok_or_else(refused)?;
+            let previous = self
+                .load(subject)?
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             if previous.manifest.id() != old_id {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             let mut old = Artifact::from_wire(&previous.bytes)?;
             for statement in &old.statements {
                 let key = old
                     .keys
                     .get(&statement.statement.signer)
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if conflicts.observe(statement, key)? {
                     return self.invalidate(subject, old_id);
                 }
             }
-            let old_statement_id = old.statements.last().ok_or_else(refused)?.statement.id()?;
+            let old_statement_id = old
+                .statements
+                .last()
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?
+                .statement
+                .id()?;
             if old_statement_id == token.id() {
                 let old_token = old.verified_authority(self.id, now, &mut conflicts)?;
                 if old_token
@@ -1012,7 +1082,11 @@ impl Admission {
                     ));
                 }
             }
-            let old_statement = &old.statements.last().ok_or_else(refused)?.statement;
+            let old_statement = &old
+                .statements
+                .last()
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?
+                .statement;
             for earlier in &old_statement.boundaries {
                 let later = token
                     .statement()
@@ -1020,12 +1094,15 @@ impl Admission {
                     .iter()
                     .chain(artifact.endpoints.iter())
                     .find(|b| b.head.binding == earlier.head.binding)
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if earlier != later {
                     if earlier.head.root.leaves >= later.head.root.leaves {
-                        return Err(refused());
+                        return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                     }
-                    let head = artifact.heads.get(&later.head.id()).ok_or_else(refused)?;
+                    let head = artifact
+                        .heads
+                        .get(&later.head.id())
+                        .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                     if !self.both_accepted(earlier, head)? {
                         self.branch_with_sources(earlier, head, Some(&artifact))?;
                     }
@@ -1036,7 +1113,7 @@ impl Admission {
             let room = self.room.blocking_lock();
             for boundary in &token.statement().boundaries {
                 if room.history_author_frozen(&boundary.head.binding.author) {
-                    return Err(refused());
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                 }
             }
             self.settled(&room, &token.statement().boundaries)?
@@ -1052,7 +1129,10 @@ impl Admission {
             && full.boundaries == token.statement().boundaries
         {
             full.equivalent(
-                artifact.statements.first().ok_or_else(refused)?,
+                artifact
+                    .statements
+                    .first()
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?,
                 &mut conflicts,
                 now,
             )?
@@ -1062,15 +1142,15 @@ impl Admission {
                 let current = full
                     .endpoints
                     .get(&old.head.binding.author)
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if old != current {
                     let head = self
                         .room
                         .blocking_lock()
                         .history_head(&self.store, &old.head.binding.author)?
-                        .ok_or_else(refused)?;
+                        .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                     if head.target() != current.head {
-                        return Err(refused());
+                        return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                     }
                     receipts.push(self.branch(old, &head)?);
                 }
@@ -1099,7 +1179,10 @@ impl Admission {
             aligned
                 .extend(&base, &intervals, &mut conflicts, now)?
                 .verify_assembly(
-                    artifact.statements.last().ok_or_else(refused)?,
+                    artifact
+                        .statements
+                        .last()
+                        .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?,
                     token,
                     &mut conflicts,
                 )?
@@ -1109,7 +1192,9 @@ impl Admission {
             Verification::Pending(_) => Err(Error::Profile(
                 "Pending: assembly requires matching ordinary branch evidence",
             )),
-            Verification::Unusable | Verification::Ineligible => Err(refused()),
+            Verification::Unusable | Verification::Ineligible => {
+                Err(Error::StreamRefused(concat!("proof verifier:", line!())))
+            }
         }
     }
 
@@ -1144,9 +1229,9 @@ impl Admission {
                 .room
                 .blocking_lock()
                 .history_head(&self.store, &author)?
-                .ok_or_else(refused)?;
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             if head.target() != boundary.head {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             self.branch(old, &head)?;
             *boundary = *old;
@@ -1165,7 +1250,7 @@ impl Admission {
         let mut work = AuthorityDerivation::new();
         loop {
             if self.retired() {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             let room = self.room.blocking_lock();
             let now = self.now();
@@ -1199,7 +1284,7 @@ impl Admission {
                 return Ok(false);
             }
             if head.root.leaves == boundary.head.root.leaves && head.target() != boundary.head {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             if head.root.leaves != 0
                 && (!read.control_effects_complete(&head.id(), head.root.leaves)?
@@ -1243,7 +1328,7 @@ impl Admission {
             let room = self.room.blocking_lock();
             let key = room
                 .history_author_key(&old.head.binding.author)
-                .ok_or_else(refused)?;
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             let read = room.history_read(&self.store)?;
             if let Some(receipt) = read.history_prefix_receipt(
                 &current.id(),
@@ -1267,7 +1352,7 @@ impl Admission {
             (key, proof)
         };
         let HistoryStep::Complete(head) = current.verify(&key, &mut WorkBudget::default())? else {
-            return Err(refused());
+            return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
         };
         let mut verifier = ConsistencyVerifier::new(head, old.head.root, proof)?;
         for _ in 0..256 {
@@ -1277,7 +1362,9 @@ impl Admission {
                     support.contexts.insert(context.hash(), context);
                 }
                 HistoryStep::Yielded => {}
-                HistoryStep::MissingContext(_) => return Err(refused()),
+                HistoryStep::MissingContext(_) => {
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())))
+                }
             }
         }
         Err(Error::Profile("Pending: branch verification incomplete"))
@@ -1376,9 +1463,11 @@ impl Admission {
         let statement = original.statement();
         if let Some(old_id) = prior {
             let subject = Subject::Sender { sender, recipient };
-            let previous = self.load(subject)?.ok_or_else(refused)?;
+            let previous = self
+                .load(subject)?
+                .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
             if previous.manifest.id() != old_id {
-                return Err(refused());
+                return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
             }
             let old = open(SealedSenderArtifact::from_wire(&previous.bytes)?)?;
             let earlier = old.statement();
@@ -1392,14 +1481,14 @@ impl Admission {
                 *equal_sender = true;
             } else {
                 if earlier.head.head.root.leaves >= statement.head.head.root.leaves {
-                    return Err(refused());
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                 }
                 let head = original
                     .artifact()
                     .evidence
                     .heads
                     .get(&statement.head.head.id())
-                    .ok_or_else(refused)?;
+                    .ok_or_else(|| Error::StreamRefused(concat!("proof verifier:", line!())))?;
                 if !self.both_accepted(&earlier.head, head)?
                     && !Self::has_branch(original.branches(), &earlier.head, head)
                 {
@@ -1423,7 +1512,7 @@ impl Admission {
             let mut work = SenderEvidenceVerify::new(original);
             loop {
                 if self.retired() {
-                    return Err(refused());
+                    return Err(Error::StreamRefused(concat!("proof verifier:", line!())));
                 }
                 let room = self.room.blocking_lock();
                 let now = self.now();
@@ -1436,7 +1525,9 @@ impl Admission {
                         revision: room.governance_revision(now)?,
                         head: room
                             .history_head(&self.store, &sender)?
-                            .ok_or_else(refused)?
+                            .ok_or_else(|| {
+                                Error::StreamRefused(concat!("proof verifier:", line!()))
+                            })?
                             .id(),
                     });
                 }
