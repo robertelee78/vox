@@ -39,6 +39,12 @@ pub(crate) struct TransferStatus {
     pub(crate) support: Option<bool>,
     pub(crate) pending: bool,
     pub(crate) failure: Option<&'static str>,
+    pub(crate) failed_stage: Option<&'static str>,
+    pub(crate) failed_subject: Option<Subject>,
+    pub(crate) probe_failure: Option<&'static str>,
+    pub(crate) serving_failure: Option<&'static str>,
+    pub(crate) inbound_probe_failure: Option<(Digest32, &'static str)>,
+    pub(crate) last_outcome: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,6 +83,8 @@ struct State {
 struct Link {
     state: tokio::sync::Mutex<State>,
     inbound: Mutex<bool>,
+    probe_failure: Mutex<Option<&'static str>>,
+    inbound_probe_failure: Mutex<Option<(Digest32, &'static str)>>,
     rooms: Mutex<BTreeMap<Digest32, RoomNews>>,
     changed: watch::Sender<()>,
 }
@@ -86,6 +94,8 @@ impl Default for Link {
         Self {
             state: tokio::sync::Mutex::new(State::default()),
             inbound: Mutex::new(false),
+            probe_failure: Mutex::new(None),
+            inbound_probe_failure: Mutex::new(None),
             rooms: Mutex::new(BTreeMap::new()),
             changed: watch::channel(()).0,
         }
@@ -126,8 +136,66 @@ pub(crate) fn status(serial: u64, room: Digest32) -> Option<TransferStatus> {
     let link = lock(&LINKS)
         .get(&serial)
         .map(|registered| Arc::clone(&registered.link))?;
-    let result = lock(&link.rooms).get(&room).map(|news| news.status);
-    result
+    let mut result = lock(&link.rooms)
+        .get(&room)
+        .map(|news| news.status)
+        .unwrap_or_default();
+    result.probe_failure = *lock(&link.probe_failure);
+    result.inbound_probe_failure = *lock(&link.inbound_probe_failure);
+    Some(result)
+}
+
+/// The first inbound capability refusal belongs to the connection, even if the
+/// room carrying that probe has not opened yet. No room-indexed state is created.
+pub(crate) fn probe_refused(conn: &Arc<VoxConnection>, room: Digest32, error: &Error) {
+    let link = link(conn.local_id(), conn);
+    lock(&link.inbound_probe_failure).get_or_insert((room, wait_reason(error)));
+}
+
+pub(crate) fn admission_observed(serial: u64, room: Digest32, changed: bool) {
+    let link = lock(&LINKS)
+        .get(&serial)
+        .map(|registered| Arc::clone(&registered.link));
+    if let Some(link) = link {
+        if let Some(news) = lock(&link.rooms).get_mut(&room) {
+            news.status.last_outcome = Some(if changed {
+                "verified proof admitted"
+            } else {
+                "verified proof kept the previously held state"
+            });
+        }
+    }
+}
+
+/// Local diagnostics only: never sent to the requesting peer. Callers first
+/// establish that this is an open local room, so arbitrary room IDs create no state.
+pub(crate) fn serving_refused(conn: &Arc<VoxConnection>, room: Digest32, error: &Error) {
+    let link = link(conn.local_id(), conn);
+    lock(&link.rooms)
+        .entry(room)
+        .or_default()
+        .status
+        .serving_failure = Some(wait_reason(error));
+}
+
+fn wait_reason(error: &Error) -> &'static str {
+    match error {
+        Error::Profile(reason)
+        | Error::MalformedAtRest(reason)
+        | Error::MalformedBundle(reason)
+        | Error::MalformedGovernance(reason)
+        | Error::StreamRefused(reason)
+        | Error::Unreachable(reason) => reason,
+        Error::SizeLimitExceeded(_) => "room evidence exceeds its size limit",
+        Error::SignatureInvalid => "room evidence signature is invalid",
+        Error::PeerRefused(crate::wire::WireError::SessionBusy) => "provider is busy",
+        Error::PeerRefused(_) => "provider refused room evidence; see provider status",
+        Error::AtRestLocked => "node is locked",
+        Error::AtRestUnlockFailed => "sealed evidence could not be opened with held key material",
+        Error::Storage { op, .. } => op,
+        Error::HistoryCapacity(_) => "room evidence byte budget is busy",
+        _ => "room evidence operation failed without a static reason",
+    }
 }
 
 /// Called only after a complete, authorized atomic publication. No history frame changes.
@@ -244,6 +312,7 @@ pub(super) struct Asking {
     pass: Option<News>,
     blocked: Option<News>,
     attempt_news: Option<News>,
+    stage: &'static str,
     deferred: BTreeMap<Subject, News>,
     told: u64,
     released: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
@@ -263,6 +332,7 @@ impl Asking {
             pass: None,
             blocked: None,
             attempt_news: None,
+            stage: "capability probe",
             deferred: BTreeMap::new(),
             told: 0,
             released: None,
@@ -324,24 +394,13 @@ impl Asking {
     pub(super) async fn defer(&mut self, c: &Connection, error: &Error) {
         let attempt_news = self.attempt_news.take();
         self.replacement = None;
-        lock(&self.link.rooms)
-            .entry(c.room)
-            .or_default()
-            .status
-            .failure = match error {
-            Error::MalformedBundle("room evidence page does not match its manifest") => {
-                Some("page does not match its manifest")
-            }
-            Error::MalformedBundle(_) | Error::SizeLimitExceeded(_) => {
-                Some("invalid room evidence answer")
-            }
-            Error::SignatureInvalid => Some("room evidence signature is invalid"),
-            Error::PeerRefused(crate::wire::WireError::SessionBusy) => Some("provider is busy"),
-            Error::PeerRefused(_) => Some("provider refused room evidence"),
-            Error::StreamRefused(_) => Some("room evidence transfer was refused"),
-            Error::Unreachable(_) => Some("provider unavailable"),
-            _ => None,
-        };
+        {
+            let mut rooms = lock(&self.link.rooms);
+            let status = &mut rooms.entry(c.room).or_default().status;
+            status.failure = Some(wait_reason(error));
+            status.failed_stage = Some(self.stage);
+            status.failed_subject = self.active;
+        }
         self.pending(c.room, true);
         if matches!(
             error,
@@ -529,6 +588,8 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     }
     if matches!(state.capability, Capability::New) {
         // Spend before awaiting: cancellation or another room cannot buy another probe.
+        asking.stage = "capability probe";
+        *lock(&link.probe_failure) = Some("capability probe did not complete");
         capability(&link, &mut state, Capability::Unavailable);
         let _changed = Changed(Arc::clone(&link));
         let ask = Ask {
@@ -542,11 +603,19 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                     .charge(fencestream::ANSWER_ENVELOPE, fencestream::ANSWER_ENVELOPE)
                     .await?;
                 if matches!(received.decode(&ask)?, Answer::Supported) {
+                    *lock(&link.probe_failure) = None;
                     capability(&link, &mut state, Capability::Supported);
+                } else {
+                    *lock(&link.probe_failure) = Some("provider did not confirm capability");
                 }
             }
-            Err(error) if refused(&error) => {}
-            Err(error) => return Err(error),
+            Err(error) if refused(&error) => {
+                *lock(&link.probe_failure) = Some(wait_reason(&error));
+            }
+            Err(error) => {
+                *lock(&link.probe_failure) = Some(wait_reason(&error));
+                return Err(error);
+            }
         }
         return Ok(true);
     }
@@ -562,6 +631,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     }
     asking.blocked = None;
     if asking.told < local {
+        asking.stage = "publication announcement";
         let _changed = Changed(Arc::clone(&link));
         let ask = Ask {
             room: c.room,
@@ -584,11 +654,13 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     // a late announcement for an already visited subject is silently lost.
     if asking.pass != Some(at) && asking.active.is_none() && asking.next >= asking.subjects.len() {
         asking.deferred.retain(|_, deferred_at| *deferred_at == at);
+        asking.stage = "proof subject selection";
         asking.subjects = subjects(c).await?;
         asking.next = 0;
         asking.pass = Some(at);
     }
     if let Some(manifest) = asking.replacement.take() {
+        asking.stage = "incoming proof storage";
         // An old incoming generation is reclaimed only in the existing bounded storage
         // quantum. Do not repeat discovery or retain a network request while doing it.
         let ((manifest, ready, step), _charge) = c
@@ -638,6 +710,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         return Ok(true);
     }
     if let Some(subject) = asking.active {
+        asking.stage = "saved proof plan";
         let plan = c
             .with_room(move |room, store, _| {
                 let Some(plan) = room.fence_plan(store, subject)? else {
@@ -657,6 +730,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         };
         let id = plan.manifest.id();
         if plan.missing.is_empty() {
+            asking.stage = "proof assembly";
             // Release every small page reservation before taking full-artifact work. The
             // existing foreground lane fits this envelope; no capacity is invented here.
             let (evidence, charge) = c
@@ -682,6 +756,7 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                     asking.attempt_news = Some((news.credentials, news.local.max(1), news.remote));
                     news.awaiting_branch = true;
                 }
+                asking.stage = "proof validation and admission";
                 let result = crate::node::actor::fence_admission::admit(c, evidence, charge).await;
                 if result.is_ok() {
                     asking.attempt_news = None;
@@ -705,7 +780,6 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                         }
                     });
                 }
-                lock(&link.rooms).entry(c.room).or_default().status.failure = None;
             }
             asking.active = None;
             asking.pending(c.room, !asking.deferred.is_empty());
@@ -724,7 +798,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
         let _changed = Changed(Arc::clone(&link));
         // Only the connection probe decides capability. A later refusal can
         // be local to one subject, for instance when its generation retired.
+        asking.stage = "proof page transfer";
         let received = fetch(c, &ask).await?;
+        asking.stage = "proof page validation and storage";
         let (received, _charge) = c
             .with_room_charged(
                 fencestream::ANSWER_ENVELOPE,
@@ -763,7 +839,6 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
                 status.received_bytes = status.received_bytes.saturating_add(bytes);
             });
             saved?;
-            lock(&link.rooms).entry(c.room).or_default().status.failure = None;
         } else {
             // Keep durable progress but do not ask this target again without real news.
             asking.active = None;
@@ -802,7 +877,9 @@ pub(super) async fn turn(c: &Connection, asking: &mut Asking) -> Result<bool> {
     SyncBook::with(&c.book, c.room, c.peer, |port| {
         port.evidence.discoveries = port.evidence.discoveries.saturating_add(1);
     });
+    asking.stage = "proof discovery";
     let received = fetch(c, &ask).await?;
+    asking.stage = "proof manifest validation and selection";
     // Decode and select the bounded discovery window in one charged room step.
     // No decoded map or page buffer may retain credit across a publication wait.
     let (discovery, _charge) = c

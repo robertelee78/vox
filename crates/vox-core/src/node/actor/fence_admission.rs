@@ -124,7 +124,22 @@ impl Node {
         let mut discoveries = 0u64;
         let mut pages = 0u64;
         let mut bytes = 0u64;
-        let mut failure = None;
+        let mut waits = String::new();
+        let me = self.profile.as_ref().map(|profile| profile.fingerprint());
+        let label = |id: &Digest32| {
+            if Some(*id) == me {
+                "this node".to_owned()
+            } else {
+                room.members
+                    .iter()
+                    .filter(|member| Some(**member) != me)
+                    .position(|member| member == id)
+                    .map_or_else(
+                        || "another member".to_owned(),
+                        |i| format!("Peer {}", i + 1),
+                    )
+            }
+        };
         if let Some(net) = &self.net {
             for peer in &room.members {
                 // A simultaneous dial can replace a connection immediately after
@@ -153,17 +168,63 @@ impl Node {
                 match status.support {
                     Some(true) => supported += 1,
                     Some(false) => unsupported += 1,
-                    None => continue,
+                    None => {}
                 }
                 pending += usize::from(status.pending);
-                failure = failure.or(status.failure);
+                if let Some(reason) = status.probe_failure {
+                    waits.push_str(&format!("\n{} capability: {reason}", label(peer)));
+                }
+                if let Some((asked_room, reason)) = status.inbound_probe_failure {
+                    waits.push_str(&format!(
+                        "\n{} first inbound capability refusal ({}): {reason}",
+                        label(peer),
+                        if asked_room == room.channel_id {
+                            "this room"
+                        } else {
+                            "another room"
+                        },
+                    ));
+                }
+                if let Some(outcome) = status.last_outcome {
+                    waits.push_str(&format!(
+                        "\n{} last evidence outcome: {outcome}",
+                        label(peer)
+                    ));
+                }
+                if let Some(reason) = status.failure {
+                    let subject = match status.failed_subject {
+                        Some(Subject::Authority(signer)) => {
+                            format!("administrative proof signed by {}", label(&signer))
+                        }
+                        Some(Subject::AuthorityFor { signer, recipient }) => format!(
+                            "administrative proof signed by {} for {}",
+                            label(&signer),
+                            label(&recipient),
+                        ),
+                        Some(Subject::Sender { sender, recipient }) => format!(
+                            "sender proof from {} for {}",
+                            label(&sender),
+                            label(&recipient),
+                        ),
+                        None => "no single proof selected".to_owned(),
+                    };
+                    waits.push_str(&format!(
+                        "\n{} last evidence wait at {} ({subject}; transfers pending={}): {reason}",
+                        label(peer),
+                        status.failed_stage.unwrap_or("unknown stage"),
+                        status.pending,
+                    ));
+                }
+                if let Some(reason) = status.serving_failure {
+                    waits.push_str(&format!(
+                        "\n{} last provider wait on this node: {reason}",
+                        label(peer),
+                    ));
+                }
             }
         }
         let mut report = format!("connected peers: {supported} supported, {unsupported} unsupported, {pending} with transfers pending; {admitted} artifacts received from current members since node start; via other holders: {relayed_authorities} authority proofs, {relayed_senders} sealed sender proofs; {discoveries} discovery requests, {pages} pages, {bytes} payload bytes");
-        if let Some(reason) = failure {
-            report.push_str("; evidence wait: ");
-            report.push_str(reason);
-        }
+        report.push_str(&waits);
         report
     }
 }
@@ -294,11 +355,15 @@ fn response(
         return if fence::probe_received(room.me(), conn) {
             Ok((Answer::Supported, None))
         } else {
-            Err(refused())
+            Err(Error::StreamRefused(
+                "provider already received a capability probe on this connection",
+            ))
         };
     }
     if !fence::negotiated(conn.serial()) {
-        return Err(refused());
+        return Err(Error::StreamRefused(
+            "provider has not received this connection's capability probe",
+        ));
     }
     if let Query::Announce { generation } = query {
         fence::announced(room.me(), conn, room.channel_id(), generation);
@@ -306,6 +371,7 @@ fn response(
     }
     if let Err(error) = room.require_governance_ready(store, now) {
         if ChannelState::governance_refreshing(&error) {
+            fence::serving_refused(conn, room.channel_id(), &error);
             return Ok((Answer::Unavailable, None));
         }
         return Err(error);
@@ -360,11 +426,24 @@ async fn send_answer(
     ask: Ask,
     send: &mut quinn::SendStream,
 ) -> Result<()> {
-    let entry = serving.room(&ask.room).ok_or_else(refused)?;
-    let private = serving.private().ok_or(Error::AtRestLocked)?;
-    let cell = entry.snapshot.upgrade().ok_or_else(refused)?;
-    let shared = entry.channel.upgrade().ok_or_else(refused)?;
-    let store = entry.store.upgrade().ok_or_else(refused)?;
+    let entry = serving
+        .room(&ask.room)
+        .ok_or(Error::StreamRefused("provider room is not open"))?;
+    let private = serving.private().ok_or(Error::Profile(
+        "provider unlocked serving lifetime is absent",
+    ))?;
+    let cell = entry
+        .snapshot
+        .upgrade()
+        .ok_or(Error::StreamRefused("provider room snapshot was retired"))?;
+    let shared = entry
+        .channel
+        .upgrade()
+        .ok_or(Error::StreamRefused("provider room state was retired"))?;
+    let store = entry
+        .store
+        .upgrade()
+        .ok_or(Error::StreamRefused("provider store was retired"))?;
     let (job, charge) = loop {
         let job = serving.budget.admit_job(entry.node, Lane::Live).await;
         match job.reserve_or_pressure(fencestream::ANSWER_ENVELOPE) {
@@ -378,7 +457,7 @@ async fn send_answer(
     };
     let lease = Arc::clone(&private.secret_work)
         .try_read_owned()
-        .map_err(|_| Error::AtRestLocked)?;
+        .map_err(|_| Error::Profile("provider secret work is busy or retiring"))?;
     let local = Arc::clone(&private);
     let disk = Arc::clone(&store);
     let snapshot = Arc::clone(&cell);
@@ -389,14 +468,26 @@ async fn send_answer(
         let room = shared.blocking_lock();
         current(&local, &disk)?;
         let now = Ms((local.evidence.clock)());
-        if room.channel_id() != id
-            || room.me() != local.node
-            || room.epoch() != epoch
-            || room.ended(now.get()).is_some()
-            || !eligible(&room, &disk, &peer)?
-            || !eligible(&room, &disk, &local.node)?
-        {
-            return Err(refused());
+        if room.channel_id() != id || room.me() != local.node {
+            return Err(Error::StreamRefused("provider room instance changed"));
+        }
+        if room.epoch() != epoch {
+            return Err(Error::StreamRefused(
+                "request epoch differs from provider room epoch",
+            ));
+        }
+        if room.ended(now.get()).is_some() {
+            return Err(Error::StreamRefused("provider room has ended"));
+        }
+        if !eligible(&room, &disk, &peer)? {
+            return Err(Error::StreamRefused(
+                "requesting peer is not current or is frozen on provider",
+            ));
+        }
+        if !eligible(&room, &disk, &local.node)? {
+            return Err(Error::StreamRefused(
+                "provider identity is not current or is frozen",
+            ));
         }
         let generation = snapshot.current().ok_or_else(refused)?.generation();
         let instance = room.history_instance(&disk)?;
@@ -428,19 +519,41 @@ async fn send_answer(
     let still = || {
         current(&private, &store)?;
         let snapshot = cell.current().ok_or_else(refused)?;
-        if snapshot.epoch() != epoch
-            || !snapshot.is_member(&peer)
+        if snapshot.epoch() != epoch {
+            return Err(Error::StreamRefused(
+                "provider epoch changed before sending evidence",
+            ));
+        }
+        if !snapshot.is_member(&peer)
             || !snapshot.is_member(&private.node)
             || snapshot.is_frozen(&peer)
             || snapshot.is_frozen(&private.node)
-            || (carries
-                && (snapshot.generation() != generation
-                    || deadline.is_some_and(|d| (private.evidence.clock)() >= d)))
-            || pin.as_ref().is_some_and(|pin| !pin.valid())
-            || history_stream::transfer_generation(&store, private.node, id, instance, epoch)?
-                != binding
         {
-            return Err(refused());
+            return Err(Error::StreamRefused(
+                "provider membership or frozen state changed before sending evidence",
+            ));
+        }
+        if carries && snapshot.generation() != generation {
+            return Err(Error::StreamRefused(
+                "provider authorization generation changed before sending evidence",
+            ));
+        }
+        if carries && deadline.is_some_and(|d| (private.evidence.clock)() >= d) {
+            return Err(Error::StreamRefused(
+                "provider governance deadline elapsed before sending evidence",
+            ));
+        }
+        if pin.as_ref().is_some_and(|pin| !pin.valid()) {
+            return Err(Error::StreamRefused(
+                "provider evidence pin was retired before sending",
+            ));
+        }
+        if history_stream::transfer_generation(&store, private.node, id, instance, epoch)?
+            != binding
+        {
+            return Err(Error::StreamRefused(
+                "provider evidence binding changed before sending",
+            ));
         }
         Ok(())
     };
@@ -454,29 +567,50 @@ pub(super) async fn serve(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
+    let mut observed_room = None;
+    let mut observed_probe = false;
     let attempt = async {
         let ask = fencestream::read_ask(&mut recv).await?;
         let room = ask.room;
-        let serving = net.serving().ok_or_else(refused)?;
+        observed_room = Some(room);
+        observed_probe = matches!(&ask.query, Query::Probe);
+        let serving = net.serving().ok_or(Error::StreamRefused(
+            "provider serving lifetime is unavailable",
+        ))?;
         let lifetime = crate::transport::stream_transport::Fence::new();
         let token = serving
             .begin(room, peer, conn.serial(), Arc::clone(&lifetime))
-            .ok_or_else(refused)?;
+            .ok_or(Error::StreamRefused(
+                "provider room request admission is unavailable",
+            ))?;
         let result = if serving.place(room, token, Place::Fence) {
             let left = send.stopped();
             tokio::select! {
                 biased;
-                () = lifetime.retired() => Err(refused()),
-                _ = left => Err(refused()),
-                result = send_answer(serving,conn,peer,ask,&mut send) => result,
+                () = lifetime.retired() => Err(Error::StreamRefused("provider serving lifetime ended during request")),
+                _ = left => Err(Error::StreamRefused("requesting peer closed the evidence stream")),
+                result = send_answer(serving,Arc::clone(&conn),peer,ask,&mut send) => result,
             }
         } else {
-            Err(refused())
+            Err(Error::StreamRefused(
+                "provider evidence lane admission is unavailable",
+            ))
         };
         serving.end(room, token);
         result
     };
-    if attempt.await.is_err() {
+    if let Err(error) = attempt.await {
+        if let Some(room) = observed_room {
+            if observed_probe {
+                fence::probe_refused(&conn, room, &error);
+            }
+            if net
+                .serving()
+                .is_some_and(|serving| serving.room(&room).is_some())
+            {
+                fence::serving_refused(&conn, room, &error);
+            }
+        }
         crate::transport::streams::refuse(&mut send, &mut recv);
     }
 }
@@ -497,6 +631,7 @@ pub(crate) async fn admit(
     })
     .await
     .map_err(|_| Error::Profile("room evidence admission worker stopped"))??;
+    fence::admission_observed(c.conn.serial(), c.room, changed);
     if !changed {
         return Ok(false);
     }

@@ -111,6 +111,13 @@ impl RoomSnapshot {
     pub(crate) fn is_member(&self, id: &Digest32) -> bool {
         self.is_author(id) && !self.has_left(id)
     }
+    /// Current members, without opening the room or copying its roster.
+    pub(crate) fn members(&self) -> impl Iterator<Item = Digest32> + '_ {
+        self.authors
+            .iter()
+            .copied()
+            .filter(move |id| self.is_member(id))
+    }
     /// A departed author's narrow standing to recover its own signed history, as the room
     /// judged it when this snapshot was published.
     pub(crate) fn recovery_standing(&self, id: &Digest32) -> bool {
